@@ -10,6 +10,7 @@ import '../../infrastructure/preferences/ui_prefs_store.dart';
 import '../theme/echo_theme_tokens.dart';
 import '../widgets/crypto_quiz_sheet.dart';
 import '../widgets/echo_glass_surface.dart';
+import '../widgets/window_controls_bar.dart';
 import 'auth_page.dart';
 import 'devices_page.dart';
 import 'topology_settings_page.dart';
@@ -210,6 +211,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           onPressed: () => Navigator.of(context).maybePop(),
           child: const Icon(Icons.arrow_back),
         ),
+        actions: [
+          EchoWindowControlsRow(tokens: tokens),
+        ],
       ),
       content: (padding) => Padding(
         padding: padding,
@@ -586,76 +590,146 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     EchoStrings s,
     UiPrefsNotifier notifier,
   ) {
-    return MiuixCard(
-      cornerRadius: prefs.componentCornerRadius,
-      insideMargin: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. Global Proportional UI Scale (scales layout, icons, padding, buttons & text uniformly)
+        MiuixCard(
+          cornerRadius: prefs.componentCornerRadius,
+          insideMargin: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
+              Row(
+                children: [
+                  Expanded(
+                    child: MiuixText(
+                      s.t('settings.uiScaleLabel', {'percent': (prefs.uiScale * 100).round()}),
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                    ),
+                  ),
+                  MiuixTextButton(
+                    s.t('common.resetDefault'),
+                    onPressed: () => notifier.setUiScale(1.0),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              MiuixText(
+                s.t('settings.uiScaleDesc'),
+                style: TextStyle(fontSize: 12, color: tokens.textSecondary),
+              ),
+              const SizedBox(height: 10),
+              MiuixSlider(
+                value: prefs.uiScale,
+                min: 0.75,
+                max: 1.35,
+                steps: 12,
+                showKeyPoints: true,
+                onValueChanged: (v) => notifier.setUiScale(v),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  EchoActionButton(
+                    label: '-',
+                    onPressed: prefs.uiScale > 0.76
+                        ? () => notifier.setUiScale(prefs.uiScale - 0.05)
+                        : null,
+                  ),
+                  for (final preset in const [0.80, 0.90, 1.00, 1.10, 1.25])
+                    EchoActionButton(
+                      label: '${(preset * 100).round()}%',
+                      primary: (prefs.uiScale - preset).abs() < 0.025,
+                      onPressed: () => notifier.setUiScale(preset),
+                    ),
+                  EchoActionButton(
+                    label: '+',
+                    onPressed: prefs.uiScale < 1.34
+                        ? () => notifier.setUiScale(prefs.uiScale + 0.05)
+                        : null,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        // 2. Independent Font Scale fine-tuning
+        MiuixCard(
+          cornerRadius: prefs.componentCornerRadius,
+          insideMargin: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: MiuixText(
+                      s.t('settings.fontScaleLabel', {'percent': (prefs.fontScale * 100).round()}),
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                    ),
+                  ),
+                  MiuixTextButton(
+                    s.t('common.resetDefault'),
+                    onPressed: () => notifier.setFontScale(0.88),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              MiuixSlider(
+                value: prefs.fontScale,
+                min: 0.75,
+                max: 1.35,
+                steps: 12,
+                showKeyPoints: true,
+                onValueChanged: (v) => notifier.setFontScale(v),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  EchoActionButton(
+                    label: 'A-',
+                    onPressed: prefs.fontScale > 0.76
+                        ? () => notifier.setFontScale(prefs.fontScale - 0.05)
+                        : null,
+                  ),
+                  for (final preset in const [0.80, 0.88, 1.00, 1.15, 1.30])
+                    EchoActionButton(
+                      label: '${(preset * 100).round()}%',
+                      primary: (prefs.fontScale - preset).abs() < 0.025,
+                      onPressed: () => notifier.setFontScale(preset),
+                    ),
+                  EchoActionButton(
+                    label: 'A+',
+                    onPressed: prefs.fontScale < 1.34
+                        ? () => notifier.setFontScale(prefs.fontScale + 0.05)
+                        : null,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: tokens.surfaceBgPrimary,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: tokens.borderSubtle),
+                ),
                 child: MiuixText(
-                  s.t('settings.fontScaleLabel', {'percent': (prefs.fontScale * 100).round()}),
-                  style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                  s.t('settings.fontPreview', {'percent': (prefs.fontScale * 100).round()}),
+                  style: TextStyle(color: tokens.textPrimary, fontSize: 14),
                 ),
-              ),
-              MiuixTextButton(
-                s.t('common.resetDefault'),
-                onPressed: () => notifier.setFontScale(0.88),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          MiuixSlider(
-            value: prefs.fontScale,
-            min: 0.75,
-            max: 1.35,
-            steps: 12,
-            showKeyPoints: true,
-            onValueChanged: (v) => notifier.setFontScale(v),
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              EchoActionButton(
-                label: 'A-',
-                onPressed: prefs.fontScale > 0.76
-                    ? () => notifier.setFontScale(prefs.fontScale - 0.05)
-                    : null,
-              ),
-              for (final preset in const [0.80, 0.88, 1.00, 1.15, 1.30])
-                EchoActionButton(
-                  label: '${(preset * 100).round()}%',
-                  primary: (prefs.fontScale - preset).abs() < 0.025,
-                  onPressed: () => notifier.setFontScale(preset),
-                ),
-              EchoActionButton(
-                label: 'A+',
-                onPressed: prefs.fontScale < 1.34
-                    ? () => notifier.setFontScale(prefs.fontScale + 0.05)
-                    : null,
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: tokens.surfaceBgPrimary,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: tokens.borderSubtle),
-            ),
-            child: MiuixText(
-              s.t('settings.fontPreview', {'percent': (prefs.fontScale * 100).round()}),
-              style: TextStyle(color: tokens.textPrimary, fontSize: 14),
-            ),
-          ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 

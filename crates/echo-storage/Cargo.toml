@@ -11,6 +11,10 @@ repository.workspace = true
 name = "echo_storage"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+vendored-openssl = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
+
 [dependencies]
 echo-ffi-abi = { workspace = true }
 thiserror = { workspace = true }

@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -12,24 +13,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-native:
-    name: Build Server & 6 Dynamic Libraries (${{ matrix.os }})
+  build-desktop:
+    name: Build Server, Native Libs & Desktop Client (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            artifact_name: echo-v2.1-linux-x86_64
+            server_artifact: echo-v2.1-linux-x86_64
+            client_artifact: echo-client-v2.1-linux-x86_64
           - os: windows-latest
-            artifact_name: echo-v2.1-windows-x86_64
+            server_artifact: echo-v2.1-windows-x86_64
+            client_artifact: echo-client-v2.1-windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
 
-      - name: Install Linux OpenSSL dev headers
+      - name: Install Linux Build Dependencies (OpenSSL & Flutter GTK3)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libssl-dev
 
       - name: Setup Windows OpenSSL via vcpkg
         if: runner.os == 'Windows'
@@ -37,6 +49,9 @@ jobs:
         run: |
           vcpkg install openssl:x64-windows
           $opensslDir = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          if (-not (Test-Path "$opensslDir\include\openssl\evp.h")) {
+            throw "OpenSSL headers missing at $opensslDir\include"
+          }
           "OPENSSL_DIR=$opensslDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "OPENSSL_INCLUDE_DIR=$opensslDir\include" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "OPENSSL_LIB_DIR=$opensslDir\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -47,38 +62,209 @@ jobs:
           cargo build --release -p echo-server
           cargo build --release -p echo-bridge -p echo-crypto -p echo-storage -p echo-net -p echo-av -p echo-wasm-host --lib
 
-      - name: Package Linux Release Archive
+      - name: Verify Zero Leaked sqlite3_* Symbols (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if nm -D target/release/libecho_storage.so | grep -q sqlite3_; then
+            echo "ERROR: sqlite3_* symbols leaked from libecho_storage.so!"
+            exit 1
+          fi
+          echo "OK: zero sqlite3_* symbols exported"
+
+      - name: Build Linux Flutter Desktop Client (Release)
+        if: runner.os == 'Linux'
+        working-directory: apps/echo_flutter
+        run: |
+          if [ ! -f "linux/CMakeLists.txt" ]; then
+            flutter create . --platforms=linux --org org.echo --project-name echo_flutter
+            rm -f test/widget_test.dart
+          fi
+          if ! grep -q "echo_native_libs.cmake" linux/CMakeLists.txt; then
+            printf '\ninclude(echo_native_libs.cmake)\n' >> linux/CMakeLists.txt
+          fi
+          flutter config --enable-linux-desktop
+          flutter pub get
+          flutter build linux --release
+          BUNDLE_LIB_DIR="build/linux/x64/release/bundle/lib"
+          mkdir -p "$BUNDLE_LIB_DIR"
+          install -m 755 ../../target/release/libecho_{bridge,crypto,storage,net,av,wasm_runtime}.so "$BUNDLE_LIB_DIR/"
+          test -x "build/linux/x64/release/bundle/echo_flutter"
+
+      - name: Build Windows Flutter Desktop Client (Release)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: apps/echo_flutter
+        run: |
+          if (-not (Test-Path "windows\CMakeLists.txt")) {
+            flutter create . --platforms=windows --org org.echo --project-name echo_flutter
+            Remove-Item -Force -ErrorAction SilentlyContinue test\widget_test.dart
+          }
+          if (-not (Select-String -Path "windows\CMakeLists.txt" -Pattern "echo_native_libs.cmake" -Quiet)) {
+            Add-Content -Path "windows\CMakeLists.txt" -Value "`ninclude(echo_native_libs.cmake)"
+          }
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+          $bundleDir = "build\windows\x64\runner\Release"
+          Copy-Item ..\..\target\release\echo_*.dll "$bundleDir\" -Force
+          Get-ChildItem "$env:OPENSSL_DIR\bin\libcrypto*.dll", "$env:OPENSSL_DIR\bin\libssl*.dll" -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$bundleDir\" -Force
+          if (-not (Test-Path "$bundleDir\echo_flutter.exe")) {
+            throw "Missing $bundleDir\echo_flutter.exe"
+          }
+          if (-not (Test-Path "$bundleDir\echo_bridge.dll")) {
+            throw "Missing $bundleDir\echo_bridge.dll"
+          }
+
+      - name: Package Linux Release Archives (Server & Client)
         if: runner.os == 'Linux'
         run: |
           mkdir -p staging/lib
           cp target/release/echo-server staging/
           cp target/release/libecho_*.so staging/lib/
-          tar -czf "${{ matrix.artifact_name }}.tar.gz" -C staging .
-          sha256sum "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256"
+          tar -czf "${{ matrix.server_artifact }}.tar.gz" -C staging .
+          sha256sum "${{ matrix.server_artifact }}.tar.gz" > "${{ matrix.server_artifact }}.tar.gz.sha256"
 
-      - name: Package Windows Release Archive
+          tar -czf "${{ matrix.client_artifact }}.tar.gz" -C apps/echo_flutter/build/linux/x64/release/bundle .
+          sha256sum "${{ matrix.client_artifact }}.tar.gz" > "${{ matrix.client_artifact }}.tar.gz.sha256"
+
+      - name: Package Windows Release Archives (Server & Client)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path staging\lib | Out-Null
           Copy-Item target\release\echo-server.exe staging\
           Copy-Item target\release\echo_*.dll staging\lib\
-          Compress-Archive -Path staging\* -DestinationPath "${{ matrix.artifact_name }}.zip" -Force
-          (Get-FileHash "${{ matrix.artifact_name }}.zip" -Algorithm SHA256).Hash | Out-File "${{ matrix.artifact_name }}.zip.sha256" -Encoding utf8
+          $opensslDlls = Get-ChildItem "$env:OPENSSL_DIR\bin\libcrypto*.dll", "$env:OPENSSL_DIR\bin\libssl*.dll" -ErrorAction SilentlyContinue
+          if ($opensslDlls) {
+            Copy-Item $opensslDlls staging\ -Force
+            Copy-Item $opensslDlls staging\lib\ -Force
+          }
+          Compress-Archive -Path staging\* -DestinationPath "${{ matrix.server_artifact }}.zip" -Force
+          $serverHash = (Get-FileHash "${{ matrix.server_artifact }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$serverHash  ${{ matrix.server_artifact }}.zip" | Out-File "${{ matrix.server_artifact }}.zip.sha256" -Encoding ascii
+
+          Compress-Archive -Path apps\echo_flutter\build\windows\x64\runner\Release\* -DestinationPath "${{ matrix.client_artifact }}.zip" -Force
+          $clientHash = (Get-FileHash "${{ matrix.client_artifact }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$clientHash  ${{ matrix.client_artifact }}.zip" | Out-File "${{ matrix.client_artifact }}.zip.sha256" -Encoding ascii
 
       - uses: actions/upload-artifact@v5
         with:
-          name: ${{ matrix.artifact_name }}
+          name: ${{ matrix.server_artifact }}
           path: |
-            ${{ matrix.artifact_name }}.tar.gz
-            ${{ matrix.artifact_name }}.tar.gz.sha256
-            ${{ matrix.artifact_name }}.zip
-            ${{ matrix.artifact_name }}.zip.sha256
+            ${{ matrix.server_artifact }}.tar.gz
+            ${{ matrix.server_artifact }}.tar.gz.sha256
+            ${{ matrix.server_artifact }}.zip
+            ${{ matrix.server_artifact }}.zip.sha256
           if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.client_artifact }}
+          path: |
+            ${{ matrix.client_artifact }}.tar.gz
+            ${{ matrix.client_artifact }}.tar.gz.sha256
+            ${{ matrix.client_artifact }}.zip
+            ${{ matrix.client_artifact }}.zip.sha256
+          if-no-files-found: ignore
+
+  build-android:
+    name: Build Android Client (APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Configure Android NDK & Accept SDK Licenses
+        run: |
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK_PATH" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
+            NDK_PATH="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            echo "ERROR: Android NDK not found!"
+            exit 1
+          fi
+          echo "Using Android NDK: $NDK_PATH"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          if [ -x "${ANDROID_HOME:-}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Build 6 Android Native Dynamic Libraries (arm64-v8a, armeabi-v7a, x86_64)
+        run: |
+          export PATH="$PATH:$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p apps/echo_flutter/android/app/src/main/jniLibs
+          cargo ndk \
+            --platform 24 \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o apps/echo_flutter/android/app/src/main/jniLibs \
+            build --release \
+            --features echo-storage/vendored-openssl \
+            -p echo-bridge -p echo-crypto -p echo-storage -p echo-net -p echo-av -p echo-wasm-host \
+            --lib
+
+          LLVM_NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            for lib in libecho_bridge.so libecho_crypto.so libecho_storage.so libecho_net.so libecho_av.so libecho_wasm_runtime.so; do
+              test -f "apps/echo_flutter/android/app/src/main/jniLibs/$abi/$lib"
+            done
+            if "$LLVM_NM" -D "apps/echo_flutter/android/app/src/main/jniLibs/$abi/libecho_storage.so" | grep -q sqlite3_; then
+              echo "ERROR: sqlite3_* symbols leaked from Android ($abi) libecho_storage.so!"
+              exit 1
+            fi
+          done
+          echo "OK: all 6 Android native libraries verified for arm64-v8a, armeabi-v7a, x86_64"
+
+      - name: Build Android Release APK
+        working-directory: apps/echo_flutter
+        run: |
+          rm -f android/local.properties
+          if [ ! -f "android/build.gradle.kts" ] && [ ! -f "android/build.gradle" ]; then
+            cp android/app/src/main/AndroidManifest.xml /tmp/echo_AndroidManifest.xml
+            flutter create . --platforms=android --org org.echo --project-name echo_flutter
+            cp /tmp/echo_AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+            rm -f test/widget_test.dart
+            rm -rf android/app/src/main/kotlin/org/echo/echo_flutter
+          fi
+          flutter pub get
+          flutter build apk --release
+
+      - name: Package Android Release APK
+        run: |
+          cp apps/echo_flutter/build/app/outputs/flutter-apk/app-release.apk echo-client-v2.1-android.apk
+          sha256sum echo-client-v2.1-android.apk > echo-client-v2.1-android.apk.sha256
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: echo-client-v2.1-android
+          path: |
+            echo-client-v2.1-android.apk
+            echo-client-v2.1-android.apk.sha256
 
   publish-release:
     name: Create GitHub Release
-    needs: [build-native]
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-desktop, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v5

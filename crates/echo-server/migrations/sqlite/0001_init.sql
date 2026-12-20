@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     updated_at INTEGER NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_local_part_cs
+    ON accounts(
+        CASE WHEN instr(uid, '@') > 0 THEN substr(uid, 1, instr(uid, '@') - 1) ELSE uid END
+    );
+
 CREATE TABLE IF NOT EXISTS opaque_records (
     uid TEXT PRIMARY KEY REFERENCES accounts(uid) ON DELETE CASCADE,
     registration_record BLOB NOT NULL,

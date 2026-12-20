@@ -879,7 +879,11 @@ ephemeral_url = "redis://127.0.0.1:6380/0"
 [auth]
 email_verification = false
 email_dedup = "off"          # "off" | "keyed_hmac"
-registration_pow = "auto"    # 遭受注册洪泛时自动启用 Client Puzzle
+registration_pow = "auto"    # "off" | "auto" | "always"（注册一次性 BLAKE3 PoW，服主可控）
+login_pow = "auto"           # "off" | "auto" | "always"（登录一次性 BLAKE3 PoW，服主可控）
+pow_difficulty_bits = 18     # 默认前导零位数 (0..=32，服主可控；auto 洪泛时自动 +2 bit)
+registration_pow_bits = 18   # 可选：注册专用 PoW 难度位数（覆盖 pow_difficulty_bits）
+login_pow_bits = 16          # 可选：登录专用 PoW 难度位数（覆盖 pow_difficulty_bits）
 ```
 
 ### 6.8 后端迁移

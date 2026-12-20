@@ -18,10 +18,11 @@ use subtle::ConstantTimeEq;
 
 use crate::auth::ServerError;
 use crate::store::{
-    compute_envelope_id, current_unix_ms, validate_zero_sensitive_columns, AccountBootstrapRequest,
-    AccountRecord, AuditEventRecord, ColdSnapshot, DeviceRecord, DeviceRevocationRecord,
-    MailboxCapabilityRecord, MailboxEnvelopeRecord, MailboxQueueRecord, MariaDbStoreConfig,
-    OpaqueRecordRow, PreKeyRecord, RootKeyBackupRow, ServerStore, SessionTokenRecord, TableDigest,
+    compute_envelope_id, current_unix_ms, extract_uid_local_part, validate_zero_sensitive_columns,
+    AccountBootstrapRequest, AccountRecord, AuditEventRecord, ColdSnapshot, DeviceRecord,
+    DeviceRevocationRecord, MailboxCapabilityRecord, MailboxEnvelopeRecord, MailboxQueueRecord,
+    MariaDbStoreConfig, OpaqueRecordRow, PreKeyRecord, RootKeyBackupRow, ServerStore,
+    SessionTokenRecord, TableDigest,
 };
 
 /// Embedded MariaDB 10.11+ / 11+ InnoDB migration script (`0001_init.sql`).
@@ -488,15 +489,19 @@ impl ServerStore for MariaDbStore {
             }
         }
 
+        let local_part = extract_uid_local_part(&req.account.uid)?;
         let mut st = self
             .state
             .write()
             .map_err(|_| ServerError::Storage("mariadb state write lock poisoned".into()))?;
 
-        if st.accounts.contains_key(&req.account.uid) {
+        if let Some(existing_uid) = st.accounts.keys().find(|existing| {
+            existing.as_str() == req.account.uid.as_str()
+                || extract_uid_local_part(existing).ok() == Some(local_part)
+        }) {
             return Err(ServerError::Conflict(format!(
-                "account '{}' already exists",
-                req.account.uid
+                "username '{}' is already registered on this node as '{}'",
+                local_part, existing_uid
             )));
         }
 
@@ -522,6 +527,19 @@ impl ServerStore for MariaDbStore {
             .read()
             .map_err(|_| ServerError::Storage("mariadb state read lock poisoned".into()))?;
         Ok(st.accounts.get(uid).cloned())
+    }
+
+    fn get_account_by_local_part(&self, local_part: &str) -> Result<Option<AccountRecord>, ServerError> {
+        let _ = self.next_read_endpoint();
+        let st = self
+            .state
+            .read()
+            .map_err(|_| ServerError::Storage("mariadb state read lock poisoned".into()))?;
+        Ok(st
+            .accounts
+            .values()
+            .find(|acc| extract_uid_local_part(&acc.uid).ok() == Some(local_part))
+            .cloned())
     }
 
     fn get_opaque_record(&self, uid: &str) -> Result<Option<OpaqueRecordRow>, ServerError> {

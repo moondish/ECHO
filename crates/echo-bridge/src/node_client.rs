@@ -184,6 +184,150 @@ pub struct WirePreKeyRecord {
     pub created_at: u64,
 }
 
+/// Wire Proof-of-Work action matching `echo_server::pow::PowAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WirePowAction {
+    /// Account registration (`AccountBootstrap`).
+    Register,
+    /// Account login (`VerifyLoginPow`).
+    Login,
+}
+
+impl WirePowAction {
+    fn as_tag(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::Login => "login",
+        }
+    }
+}
+
+/// Wire Proof-of-Work challenge matching `echo_server::pow::PowChallenge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePowChallenge {
+    /// Whether the node operator requires PoW for this action.
+    pub required: bool,
+    /// Protected action.
+    pub action: WirePowAction,
+    /// Single-use 16-byte challenge identifier.
+    pub challenge_id: [u8; 16],
+    /// 32-byte server CSPRNG seed.
+    pub seed: [u8; 32],
+    /// Required BLAKE3 leading-zero bits (`0` when `required == false`).
+    pub difficulty_bits: u8,
+    /// Expiration timestamp in Unix milliseconds.
+    pub expires_at_ms: u64,
+}
+
+/// Wire Proof-of-Work solution matching `echo_server::pow::PowSolution`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePowSolution {
+    /// Challenge identifier issued by the node.
+    pub challenge_id: [u8; 16],
+    /// Solved 64-bit nonce.
+    pub nonce: u64,
+}
+
+/// Computes the BLAKE3 PoW digest matching `echo_server::pow::compute_pow_digest` 1:1.
+pub fn compute_wire_pow_digest(
+    action: WirePowAction,
+    uid: &str,
+    challenge_id: &[u8; 16],
+    seed: &[u8; 32],
+    nonce: u64,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ECHO-v2.1-POW-V1|");
+    h.update(action.as_tag().as_bytes());
+    h.update(b"|");
+    h.update(uid.as_bytes());
+    h.update(b"|");
+    h.update(challenge_id);
+    h.update(b"|");
+    h.update(seed);
+    h.update(b"|");
+    h.update(&nonce.to_be_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn leading_zero_bits(digest: &[u8; 32]) -> u8 {
+    let mut total: u8 = 0;
+    for &byte in digest {
+        if byte == 0 {
+            total = total.saturating_add(8);
+        } else {
+            total = total.saturating_add(byte.leading_zeros() as u8);
+            break;
+        }
+    }
+    total
+}
+
+/// Solves a server-issued [`WirePowChallenge`] for exact case-sensitive `uid`.
+///
+/// Rejects unreasonable server difficulty (`> 28` bits) to protect clients from CPU DoS.
+pub fn solve_wire_pow_challenge(
+    uid: &str,
+    challenge: &WirePowChallenge,
+) -> Result<Option<WirePowSolution>, BridgeError> {
+    if !challenge.required || challenge.difficulty_bits == 0 {
+        return Ok(None);
+    }
+    if challenge.difficulty_bits > 32 {
+        return Err(BridgeError::InvalidArg(format!(
+            "节点要求的工作量证明难度过高（{} bit，客户端安全上限 32 bit）",
+            challenge.difficulty_bits
+        )));
+    }
+    let mut nonce: u64 = 0;
+    loop {
+        let digest = compute_wire_pow_digest(
+            challenge.action,
+            uid,
+            &challenge.challenge_id,
+            &challenge.seed,
+            nonce,
+        );
+        if leading_zero_bits(&digest) >= challenge.difficulty_bits {
+            return Ok(Some(WirePowSolution {
+                challenge_id: challenge.challenge_id,
+                nonce,
+            }));
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+}
+
+/// Requests a PoW challenge from `node_host` for `(action, exact_uid)` and solves it if required.
+///
+/// Returns `(solution, verified_difficulty_bits)` where `None` means the node operator disabled PoW.
+pub fn request_and_solve_pow(
+    node_host: &str,
+    action: WirePowAction,
+    uid: &str,
+) -> Result<(Option<WirePowSolution>, Option<u8>), BridgeError> {
+    let resp = NodeRpcClient::call(
+        node_host,
+        &WireNodeRpcRequest::RequestPowChallenge {
+            action,
+            uid: uid.to_owned(),
+        },
+    )?;
+    match resp {
+        WireNodeRpcResponse::PowChallengeIssued(challenge) => {
+            if !challenge.required || challenge.difficulty_bits == 0 {
+                return Ok((None, None));
+            }
+            let bits = challenge.difficulty_bits;
+            let sol = solve_wire_pow_challenge(uid, &challenge)?;
+            Ok((sol, Some(bits)))
+        }
+        other => Err(BridgeError::Io(format!(
+            "节点 '{node_host}' 返回意外的工作量证明挑战响应: {other:?}"
+        ))),
+    }
+}
+
 /// Wire registration bootstrap request matching `echo_server::store::AccountBootstrapRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireAccountBootstrapRequest {
@@ -246,6 +390,13 @@ pub enum WireNodeRpcRequest {
         /// Highest processed sequence cursor.
         up_to_seq: u64,
     },
+    /// Request a single-use Proof-of-Work challenge for registration or login.
+    RequestPowChallenge {
+        /// Protected action (`Register` or `Login`).
+        action: WirePowAction,
+        /// Exact case-sensitive federated UID.
+        uid: String,
+    },
     /// Atomically bootstrap account, OPAQUE verifier, device, and component PreKeys.
     AccountBootstrap {
         /// Registration payload.
@@ -254,6 +405,17 @@ pub enum WireNodeRpcRequest {
         initial_session_token_hash: Option<[u8; 32]>,
         /// Optional session expiration timestamp.
         session_expires_at: Option<u64>,
+        /// Proof-of-Work solution when required by the node.
+        #[serde(default)]
+        pow_solution: Option<WirePowSolution>,
+    },
+    /// Submit login Proof-of-Work and verify exact case-sensitive account existence on the node.
+    VerifyLoginPow {
+        /// Exact case-sensitive federated UID.
+        uid: String,
+        /// Proof-of-Work solution when required by the node.
+        #[serde(default)]
+        pow_solution: Option<WirePowSolution>,
     },
     /// Fetch account identity, OPAQUE record, and active devices.
     FetchAccount {
@@ -294,10 +456,19 @@ pub enum WireNodeRpcResponse {
         /// Number of deleted envelopes.
         purged: usize,
     },
+    /// Issued single-use Proof-of-Work challenge.
+    PowChallengeIssued(WirePowChallenge),
     /// Registration bootstrap completed.
     AccountBootstrapped {
         /// Registered account UID.
         uid: String,
+    },
+    /// Login Proof-of-Work and strict case-sensitive account verification succeeded.
+    LoginAuthorized {
+        /// Canonical UID on the node.
+        uid: String,
+        /// Verified PoW difficulty bits (`None` if disabled by operator).
+        pow_bits: Option<u8>,
     },
     /// Account info snapshot.
     AccountInfo {

@@ -21,6 +21,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Install Linux OpenSSL dev headers
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
@@ -56,6 +57,24 @@ jobs:
           echo "OK: zero sqlite3_* symbols exported"
       - name: Release Crypto SLO Benchmark Assertion
         run: cargo test -p echo-crypto --release
+      - name: Stage Native Libraries for Desktop Client Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p native-libs-stage
+          cp target/release/libecho_{bridge,crypto,storage,net,av,wasm_runtime}.so native-libs-stage/
+      - name: Stage Native Libraries for Desktop Client Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path native-libs-stage | Out-Null
+          Copy-Item target\release\echo_*.dll native-libs-stage\ -Force
+          Get-ChildItem "$env:OPENSSL_DIR\bin\libcrypto*.dll", "$env:OPENSSL_DIR\bin\libssl*.dll" -ErrorAction SilentlyContinue |
+            Copy-Item -Destination native-libs-stage\ -Force
+      - uses: actions/upload-artifact@v5
+        with:
+          name: native-libs-${{ matrix.os }}
+          path: native-libs-stage/*
+          retention-days: 1
 
   flutter-client:
     name: ECHO v2.1 Flutter Client (Analyze & Test)
@@ -65,6 +84,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
       - name: Enforce Dart Zero-Network & Zero-Secret Policy
         run: |
           if grep -rnE "package:(http|dio)/|HttpClient|RawDatagramSocket" apps/echo_flutter/lib/; then
@@ -78,3 +98,166 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
+
+  flutter-desktop-build:
+    name: Flutter Desktop Client Build (${{ matrix.os }})
+    needs: [rust-workspace, flutter-client]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: ci-echo-client-linux-x86_64
+          - os: windows-latest
+            artifact_name: ci-echo-client-windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: actions/download-artifact@v5
+        with:
+          name: native-libs-${{ matrix.os }}
+          path: target/release
+      - name: Install Linux Flutter Desktop Dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+      - name: Build Linux Flutter Client (Release)
+        if: runner.os == 'Linux'
+        working-directory: apps/echo_flutter
+        run: |
+          if [ ! -f "linux/CMakeLists.txt" ]; then
+            flutter create . --platforms=linux --org org.echo --project-name echo_flutter
+            rm -f test/widget_test.dart
+          fi
+          if ! grep -q "echo_native_libs.cmake" linux/CMakeLists.txt; then
+            printf '\ninclude(echo_native_libs.cmake)\n' >> linux/CMakeLists.txt
+          fi
+          flutter config --enable-linux-desktop
+          flutter pub get
+          flutter build linux --release
+          BUNDLE_LIB_DIR="build/linux/x64/release/bundle/lib"
+          mkdir -p "$BUNDLE_LIB_DIR"
+          install -m 755 ../../target/release/libecho_{bridge,crypto,storage,net,av,wasm_runtime}.so "$BUNDLE_LIB_DIR/"
+          test -x "build/linux/x64/release/bundle/echo_flutter"
+      - name: Build Windows Flutter Client (Release)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: apps/echo_flutter
+        run: |
+          if (-not (Test-Path "windows\CMakeLists.txt")) {
+            flutter create . --platforms=windows --org org.echo --project-name echo_flutter
+            Remove-Item -Force -ErrorAction SilentlyContinue test\widget_test.dart
+          }
+          if (-not (Select-String -Path "windows\CMakeLists.txt" -Pattern "echo_native_libs.cmake" -Quiet)) {
+            Add-Content -Path "windows\CMakeLists.txt" -Value "`ninclude(echo_native_libs.cmake)"
+          }
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+          $bundleDir = "build\windows\x64\runner\Release"
+          Copy-Item ..\..\target\release\*.dll "$bundleDir\" -Force
+          if (-not (Test-Path "$bundleDir\echo_flutter.exe")) {
+            throw "Missing $bundleDir\echo_flutter.exe"
+          }
+          if (-not (Test-Path "$bundleDir\echo_bridge.dll")) {
+            throw "Missing $bundleDir\echo_bridge.dll"
+          }
+      - name: Package Linux Preview Client
+        if: runner.os == 'Linux'
+        run: tar -czf "${{ matrix.artifact_name }}.tar.gz" -C apps/echo_flutter/build/linux/x64/release/bundle .
+      - name: Package Windows Preview Client
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path apps\echo_flutter\build\windows\x64\runner\Release\* -DestinationPath "${{ matrix.artifact_name }}.zip" -Force
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.artifact_name }}.tar.gz
+            ${{ matrix.artifact_name }}.zip
+          if-no-files-found: ignore
+          retention-days: 7
+
+  flutter-android-build:
+    name: Flutter Android Client Build (arm64-v8a APK)
+    needs: [flutter-client]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-ci-arm64
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Configure Android NDK & Accept SDK Licenses
+        run: |
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK_PATH" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
+            NDK_PATH="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            echo "ERROR: Android NDK not found!"
+            exit 1
+          fi
+          echo "Using Android NDK: $NDK_PATH"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          if [ -x "${ANDROID_HOME:-}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+      - name: Build 6 Android Native Dynamic Libraries (arm64-v8a)
+        run: |
+          export PATH="$PATH:$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p apps/echo_flutter/android/app/src/main/jniLibs
+          cargo ndk \
+            --platform 24 \
+            -t arm64-v8a \
+            -o apps/echo_flutter/android/app/src/main/jniLibs \
+            build --release \
+            --features echo-storage/vendored-openssl \
+            -p echo-bridge -p echo-crypto -p echo-storage -p echo-net -p echo-av -p echo-wasm-host \
+            --lib
+          LLVM_NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for lib in libecho_bridge.so libecho_crypto.so libecho_storage.so libecho_net.so libecho_av.so libecho_wasm_runtime.so; do
+            test -f "apps/echo_flutter/android/app/src/main/jniLibs/arm64-v8a/$lib"
+          done
+          if "$LLVM_NM" -D "apps/echo_flutter/android/app/src/main/jniLibs/arm64-v8a/libecho_storage.so" | grep -q sqlite3_; then
+            echo "ERROR: sqlite3_* symbols leaked from Android libecho_storage.so!"
+            exit 1
+          fi
+          echo "OK: all 6 Android arm64-v8a native libraries verified"
+      - name: Build Android Release APK (arm64-v8a)
+        working-directory: apps/echo_flutter
+        run: |
+          rm -f android/local.properties
+          if [ ! -f "android/build.gradle.kts" ] && [ ! -f "android/build.gradle" ]; then
+            cp android/app/src/main/AndroidManifest.xml /tmp/echo_AndroidManifest.xml
+            flutter create . --platforms=android --org org.echo --project-name echo_flutter
+            cp /tmp/echo_AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+            rm -f test/widget_test.dart
+            rm -rf android/app/src/main/kotlin/org/echo/echo_flutter
+          fi
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ci-echo-client-android-arm64
+          path: apps/echo_flutter/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 7

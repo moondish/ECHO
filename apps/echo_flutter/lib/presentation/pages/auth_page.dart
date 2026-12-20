@@ -8,6 +8,7 @@ import '../../infrastructure/i18n/lang_pack_store.dart';
 import '../../infrastructure/preferences/ui_prefs_store.dart';
 import '../theme/echo_theme_tokens.dart';
 import '../widgets/echo_glass_surface.dart';
+import '../widgets/window_controls_bar.dart';
 import 'settings_page.dart';
 
 /// Production Account Login (OPAQUE zero-knowledge), Registration (with real 24-word BIP-39
@@ -193,6 +194,7 @@ class _AuthPageState extends ConsumerState<AuthPage> {
             ),
             child: Icon(Icons.settings_outlined, color: tokens.textSecondary),
           ),
+          EchoWindowControlsRow(tokens: tokens),
         ],
       ),
       content: (padding) => Stack(

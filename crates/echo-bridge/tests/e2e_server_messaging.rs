@@ -180,7 +180,10 @@ async fn e2e_alice_bob_pqc_messaging_and_restart_via_real_echo_server() {
         };
         let sync_alice_res: serde_json::Value =
             serde_json::from_str(&sync_alice_raw).unwrap_or_default();
-        assert_eq!(sync_alice_res["new_messages"], serde_json::json!(1));
+        assert!(
+            sync_alice_res["new_messages"].as_u64().unwrap_or(0) >= 1,
+            "expected at least Bob's reply (+ auto delivery receipt): {sync_alice_raw}"
+        );
 
         // 5. Simulate Bob restarting completely and unlocking via OPAQUE;
         //    persisted encrypted ComponentKeyPool must still decrypt offline messages!
@@ -216,7 +219,10 @@ async fn e2e_alice_bob_pqc_messaging_and_restart_via_real_echo_server() {
         };
         let bob_sync2: serde_json::Value =
             serde_json::from_str(&bob_sync2_raw).unwrap_or_default();
-        assert_eq!(bob_sync2["new_messages"], serde_json::json!(1));
+        assert!(
+            bob_sync2["new_messages"].as_u64().unwrap_or(0) >= 1,
+            "expected Alice's offline message (+ auto delivery receipt): {bob_sync2_raw}"
+        );
 
         let bob_msgs2_raw = bob_restarted.handle_json(
             &serde_json::json!({
@@ -776,13 +782,14 @@ async fn e2e_alice_bob_pqc_messaging_and_restart_via_real_echo_server() {
         let audits: Vec<serde_json::Value> = serde_json::from_str(&audit_raw).unwrap_or_default();
         assert!(audits.len() >= 4);
 
-        // 8. Verify conversation deduplication (re-creating DM with same peer reuses existing ID)
-        //    and permanent deletion removes conversation + purges SQLCipher messages.
+        // 8. Verify exact case-sensitive conversation deduplication (re-creating DM with exact
+        //    peer reuses existing ID; different case creates a distinct conversation) and
+        //    permanent deletion removes conversation + purges SQLCipher messages.
         let dup_conv_raw = alice.handle_json(
             &serde_json::json!({
                 "op": "create_conversation",
                 "account_id": alice_id,
-                "peer_id": bob_id.to_ascii_uppercase(),
+                "peer_id": bob_id,
                 "title": "Bob Duplicate",
                 "is_group": false
             })
@@ -794,6 +801,24 @@ async fn e2e_alice_bob_pqc_messaging_and_restart_via_real_echo_server() {
         };
         let dup_conv: serde_json::Value = serde_json::from_str(&dup_conv_raw).unwrap_or_default();
         assert_eq!(dup_conv["id"].as_str(), Some(alice_conv_id.as_str()));
+
+        let diff_case_conv_raw = alice.handle_json(
+            &serde_json::json!({
+                "op": "create_conversation",
+                "account_id": alice_id,
+                "peer_id": bob_id.to_ascii_uppercase(),
+                "title": "BOB Upper",
+                "is_group": false
+            })
+            .to_string(),
+        );
+        assert!(diff_case_conv_raw.is_ok());
+        let Ok(diff_case_conv_raw) = diff_case_conv_raw else {
+            return;
+        };
+        let diff_case_conv: serde_json::Value =
+            serde_json::from_str(&diff_case_conv_raw).unwrap_or_default();
+        assert_ne!(diff_case_conv["id"].as_str(), Some(alice_conv_id.as_str()));
 
         let alice_convs_raw = alice.handle_json(
             &serde_json::json!({
@@ -838,6 +863,377 @@ async fn e2e_alice_bob_pqc_messaging_and_restart_via_real_echo_server() {
         let after_del_msgs: Vec<serde_json::Value> =
             serde_json::from_str(&after_del_msgs_raw).unwrap_or_default();
         assert!(after_del_msgs.is_empty());
+    })
+    .await;
+    assert!(join.is_ok());
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn strict_case_sensitive_uniqueness_and_pow_e2e() {
+    let bind_addr: SocketAddr = "127.0.0.1:0"
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
+    let bound = bind_node_server(bind_addr, false).await;
+    assert!(bound.is_ok(), "bind_node_server failed: {:?}", bound.err());
+    let Ok((server_addr, server_handle)) = bound else {
+        return;
+    };
+    let node_host_ip = format!("127.0.0.1:{}", server_addr.port());
+    let node_host_alias = format!("localhost:{}", server_addr.port());
+
+    let dir_a = tempfile::tempdir().ok();
+    let dir_b = tempfile::tempdir().ok();
+    let dir_c = tempfile::tempdir().ok();
+    let (Some(dir_a), Some(dir_b), Some(dir_c)) = (dir_a, dir_b, dir_c) else {
+        server_handle.abort();
+        return;
+    };
+    let path_a = dir_a.path().to_path_buf();
+    let path_b = dir_b.path().to_path_buf();
+    let path_c = dir_c.path().to_path_buf();
+
+    let join = tokio::task::spawn_blocking(move || {
+        let (Ok(mut eng_a), Ok(mut eng_b), Ok(mut eng_c)) = (
+            ProductionEngine::open(&path_a),
+            ProductionEngine::open(&path_b),
+            ProductionEngine::open(&path_c),
+        ) else {
+            return;
+        };
+
+        // 1. Register "Alice@127.0.0.1:<port>" (automatically solves server registration PoW)
+        let reg_upper = eng_a.handle_json(
+            &serde_json::json!({
+                "op": "register_account",
+                "username": "Alice",
+                "node_host": node_host_ip,
+                "password": "AlicePassword!2026"
+            })
+            .to_string(),
+        );
+        assert!(reg_upper.is_ok(), "Alice register failed: {:?}", reg_upper.err());
+
+        // 2. Registering "Alice@localhost:<port>" on the SAME node MUST fail (host alias bypass blocked!)
+        let reg_alias_dup = eng_b.handle_json(
+            &serde_json::json!({
+                "op": "register_account",
+                "username": "Alice",
+                "node_host": node_host_alias,
+                "password": "DupPassword!2026"
+            })
+            .to_string(),
+        );
+        assert!(
+            reg_alias_dup.is_err(),
+            "same-node host-alias duplicate username 'Alice' should be rejected"
+        );
+
+        // 3. Registering "alice@127.0.0.1:<port>" (lowercase) MUST succeed (strictly case-sensitive!)
+        let reg_lower = eng_c.handle_json(
+            &serde_json::json!({
+                "op": "register_account",
+                "username": "alice",
+                "node_host": node_host_ip,
+                "password": "alicePassword!2026"
+            })
+            .to_string(),
+        );
+        assert!(reg_lower.is_ok(), "lowercase alice register failed: {:?}", reg_lower.err());
+
+        // 4. Reopen Alice's vault: wrong-case login MUST fail, exact-case login with server Login PoW MUST succeed
+        drop(eng_a);
+        let Ok(mut eng_a2) = ProductionEngine::open(&path_a) else {
+            return;
+        };
+        let wrong_case_login = eng_a2.handle_json(
+            &serde_json::json!({
+                "op": "login_opaque",
+                "account_id": format!("alice@{node_host_ip}"),
+                "password": "AlicePassword!2026"
+            })
+            .to_string(),
+        );
+        assert!(wrong_case_login.is_err());
+
+        let exact_login = eng_a2.handle_json(
+            &serde_json::json!({
+                "op": "login_opaque",
+                "account_id": format!("Alice@{node_host_ip}"),
+                "password": "AlicePassword!2026"
+            })
+            .to_string(),
+        );
+        assert!(exact_login.is_ok(), "exact-case login with PoW failed: {:?}", exact_login.err());
+    })
+    .await;
+    assert!(join.is_ok());
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn delivery_read_receipts_multihop_group_relay_and_topology_graph_e2e() {
+    let bind_addr: SocketAddr = "127.0.0.1:0"
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
+    let bound = bind_node_server(bind_addr, false).await;
+    assert!(bound.is_ok());
+    let Ok((server_addr, server_handle)) = bound else {
+        return;
+    };
+    let node_host = format!("127.0.0.1:{}", server_addr.port());
+    let alice_id = format!("Alice@{node_host}");
+    let bob_id = format!("Bob@{node_host}");
+    let carol_id = format!("Carol@{node_host}");
+
+    let (Some(da), Some(db), Some(dc)) = (
+        tempfile::tempdir().ok(),
+        tempfile::tempdir().ok(),
+        tempfile::tempdir().ok(),
+    ) else {
+        server_handle.abort();
+        return;
+    };
+    let (pa, pb, pc) = (
+        da.path().to_path_buf(),
+        db.path().to_path_buf(),
+        dc.path().to_path_buf(),
+    );
+
+    let join = tokio::task::spawn_blocking(move || {
+        let (Ok(mut alice), Ok(mut bob), Ok(mut carol)) = (
+            ProductionEngine::open(&pa),
+            ProductionEngine::open(&pb),
+            ProductionEngine::open(&pc),
+        ) else {
+            return;
+        };
+
+        for (eng, user, pass) in [
+            (&mut alice, "Alice", "AlicePass!2026"),
+            (&mut bob, "Bob", "BobPass!2026"),
+            (&mut carol, "Carol", "CarolPass!2026"),
+        ] {
+            let r = eng.handle_json(
+                &serde_json::json!({
+                    "op": "register_account",
+                    "username": user,
+                    "node_host": node_host,
+                    "password": pass
+                })
+                .to_string(),
+            );
+            assert!(r.is_ok(), "register {user} failed: {:?}", r.err());
+        }
+
+        // 1. Direct DM: Delivery Receipt (auto on sync) -> Read Receipt (on read)
+        let dm_raw = alice.handle_json(
+            &serde_json::json!({
+                "op": "create_conversation",
+                "account_id": alice_id,
+                "peer_id": bob_id,
+                "title": "Bob",
+                "is_group": false
+            })
+            .to_string(),
+        );
+        assert!(dm_raw.is_ok());
+        let Ok(dm_raw) = dm_raw else { return };
+        let dm_val: serde_json::Value = serde_json::from_str(&dm_raw).unwrap_or_default();
+        let dm_id = dm_val["id"].as_str().unwrap_or("").to_owned();
+
+        let sent_raw = alice.handle_json(
+            &serde_json::json!({
+                "op": "send_text",
+                "account_id": alice_id,
+                "conversation_id": dm_id,
+                "text": "Receipt check"
+            })
+            .to_string(),
+        );
+        assert!(sent_raw.is_ok());
+        let Ok(sent_raw) = sent_raw else { return };
+        let sent_val: serde_json::Value = serde_json::from_str(&sent_raw).unwrap_or_default();
+        let sent_msg_id = sent_val["msg_id"].as_str().unwrap_or("").to_owned();
+        assert!(sent_val["delivered_at_ms"].is_null());
+        assert!(sent_val["read_at_ms"].is_null());
+
+        // Bob pulls message -> automatically emits E2EE delivery_receipt
+        assert!(bob
+            .handle_json(&serde_json::json!({ "op": "sync_messages", "account_id": bob_id }).to_string())
+            .is_ok());
+        // Alice pulls delivery_receipt -> sees delivered_at_ms != null, read_at_ms == null
+        assert!(alice
+            .handle_json(&serde_json::json!({ "op": "sync_messages", "account_id": alice_id }).to_string())
+            .is_ok());
+        let msgs_after_deliv: Vec<serde_json::Value> = serde_json::from_str(
+            &alice
+                .handle_json(
+                    &serde_json::json!({
+                        "op": "list_messages",
+                        "account_id": alice_id,
+                        "conversation_id": dm_id
+                    })
+                    .to_string(),
+                )
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        assert!(msgs_after_deliv[0]["delivered_at_ms"].is_number());
+        assert!(msgs_after_deliv[0]["read_at_ms"].is_null());
+
+        // Bob reads conversation and sends read_receipt
+        let bob_convs: Vec<serde_json::Value> = serde_json::from_str(
+            &bob.handle_json(&serde_json::json!({ "op": "list_conversations", "account_id": bob_id }).to_string())
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        let bob_dm_id = bob_convs
+            .iter()
+            .find(|c| c["peer_id"].as_str() == Some(alice_id.as_str()))
+            .and_then(|c| c["id"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        assert!(bob
+            .handle_json(
+                &serde_json::json!({
+                    "op": "send_read_receipt",
+                    "account_id": bob_id,
+                    "conversation_id": bob_dm_id,
+                    "up_to_msg_id": sent_msg_id
+                })
+                .to_string()
+            )
+            .is_ok());
+        assert!(alice
+            .handle_json(&serde_json::json!({ "op": "sync_messages", "account_id": alice_id }).to_string())
+            .is_ok());
+        let msgs_after_read: Vec<serde_json::Value> = serde_json::from_str(
+            &alice
+                .handle_json(
+                    &serde_json::json!({
+                        "op": "list_messages",
+                        "account_id": alice_id,
+                        "conversation_id": dm_id
+                    })
+                    .to_string(),
+                )
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        assert!(msgs_after_read[0]["delivered_at_ms"].is_number());
+        assert!(msgs_after_read[0]["read_at_ms"].is_number());
+
+        // 2. Multi-Hop Group Member Relay (Alice -> Bob -> Carol in Tree mode!)
+        assert!(alice
+            .handle_json(&serde_json::json!({ "op": "set_topology_policy", "mode": "tree" }).to_string())
+            .is_ok());
+        let grp_raw = alice.handle_json(
+            &serde_json::json!({
+                "op": "create_conversation",
+                "account_id": alice_id,
+                "peer_id": "relay-team@echo.local",
+                "title": "Relay Group",
+                "is_group": true
+            })
+            .to_string(),
+        );
+        assert!(grp_raw.is_ok());
+        let Ok(grp_raw) = grp_raw else { return };
+        let grp_val: serde_json::Value = serde_json::from_str(&grp_raw).unwrap_or_default();
+        let grp_id = grp_val["id"].as_str().unwrap_or("").to_owned();
+        for member in [&bob_id, &carol_id] {
+            assert!(alice
+                .handle_json(
+                    &serde_json::json!({
+                        "op": "group_add_member",
+                        "account_id": alice_id,
+                        "conversation_id": grp_id,
+                        "member_id": member
+                    })
+                    .to_string()
+                )
+                .is_ok());
+        }
+        // Send in Tree mode: Alice sends Hop 1 ONLY to Bob; Bob syncs & relays Hop 2 to Carol!
+        assert!(alice
+            .handle_json(
+                &serde_json::json!({
+                    "op": "send_text",
+                    "account_id": alice_id,
+                    "conversation_id": grp_id,
+                    "text": "Multi-hop group relay payload"
+                })
+                .to_string()
+            )
+            .is_ok());
+        // Carol syncs BEFORE Bob: should NOT have the text yet (proving Alice only sent Hop 1 to Bob)
+        assert!(carol
+            .handle_json(&serde_json::json!({ "op": "sync_messages", "account_id": carol_id }).to_string())
+            .is_ok());
+        // Bob syncs -> receives Hop 1 from Alice AND automatically relays Hop 2 to Carol!
+        assert!(bob
+            .handle_json(&serde_json::json!({ "op": "sync_messages", "account_id": bob_id }).to_string())
+            .is_ok());
+        // Carol syncs -> receives Hop 2 relayed by Bob!
+        assert!(carol
+            .handle_json(&serde_json::json!({ "op": "sync_messages", "account_id": carol_id }).to_string())
+            .is_ok());
+        let carol_convs: Vec<serde_json::Value> = serde_json::from_str(
+            &carol
+                .handle_json(&serde_json::json!({ "op": "list_conversations", "account_id": carol_id }).to_string())
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        let carol_grp_id = carol_convs
+            .iter()
+            .find(|c| c["is_group"] == serde_json::json!(true))
+            .and_then(|c| c["id"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        assert!(!carol_grp_id.is_empty());
+        let carol_msgs: Vec<serde_json::Value> = serde_json::from_str(
+            &carol
+                .handle_json(
+                    &serde_json::json!({
+                        "op": "list_messages",
+                        "account_id": carol_id,
+                        "conversation_id": carol_grp_id
+                    })
+                    .to_string(),
+                )
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        let relayed = carol_msgs
+            .iter()
+            .find(|m| m["body"].as_str() == Some("Multi-hop group relay payload"));
+        assert!(relayed.is_some(), "Carol did not receive multi-hop relayed group message");
+        if let Some(m) = relayed {
+            assert_eq!(m["sender_uid"].as_str(), Some(alice_id.as_str()));
+            let hops: Vec<String> = m["relay_path"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            assert_eq!(hops, vec![alice_id.clone(), bob_id.clone(), carol_id.clone()]);
+        }
+
+        // 3. Verify Live Vector Topology Graph contains self, home node, contacts, groups & group_hop edges
+        let graph_raw = carol.handle_json(
+            &serde_json::json!({
+                "op": "get_topology_graph",
+                "account_id": carol_id
+            })
+            .to_string(),
+        );
+        assert!(graph_raw.is_ok());
+        let Ok(graph_raw) = graph_raw else { return };
+        let graph: serde_json::Value = serde_json::from_str(&graph_raw).unwrap_or_default();
+        let edges = graph["edges"].as_array().cloned().unwrap_or_default();
+        assert!(
+            edges.iter().any(|e| e["kind"].as_str() == Some("group_hop")),
+            "expected observed group_hop edges in live topology graph: {graph_raw}"
+        );
     })
     .await;
     assert!(join.is_ok());

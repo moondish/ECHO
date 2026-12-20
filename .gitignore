@@ -3,22 +3,21 @@
 **/*.rs.bk
 Cargo.lock
 
-# Node / pnpm / Frontend
-node_modules/
-dist/
-dist-ssr/
-*.local
-.pnpm-store/
+# Flutter / Dart
+apps/echo_flutter/build/
+apps/echo_flutter/.dart_tool/
+apps/echo_flutter/.flutter-plugins*
+apps/echo_flutter/linux/flutter/ephemeral/
+apps/echo_flutter/windows/flutter/ephemeral/
+apps/echo_flutter/android/local.properties
+apps/echo_flutter/android/app/src/main/jniLibs/
 
-# Tauri / Android
-apps/echo-client/src-tauri/gen/
-apps/echo-client/src-tauri/target/
-
-# Databases & Secrets
+# Databases, Encrypted Backups & Secrets
 *.db
 *.db-wal
 *.db-shm
 *.sqlite
+*.echobak
 *.key
 *.pem
 .env

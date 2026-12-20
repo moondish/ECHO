@@ -18,11 +18,11 @@ use subtle::ConstantTimeEq;
 
 use crate::auth::ServerError;
 use crate::store::{
-    compute_envelope_id, current_unix_ms, validate_zero_sensitive_columns, AccountBootstrapRequest,
-    AccountRecord, AccountStatus, AuditEventRecord, ColdSnapshot, DeviceRecord,
-    DeviceRevocationRecord, MailboxCapabilityRecord, MailboxEnvelopeRecord, MailboxQueueRecord,
-    OpaqueRecordRow, PreKeyRecord, RootKeyBackupRow, ServerStore, SessionTokenRecord,
-    SqliteStoreConfig, TableDigest,
+    compute_envelope_id, current_unix_ms, extract_uid_local_part, validate_zero_sensitive_columns,
+    AccountBootstrapRequest, AccountRecord, AccountStatus, AuditEventRecord, ColdSnapshot,
+    DeviceRecord, DeviceRevocationRecord, MailboxCapabilityRecord, MailboxEnvelopeRecord,
+    MailboxQueueRecord, OpaqueRecordRow, PreKeyRecord, RootKeyBackupRow, ServerStore,
+    SessionTokenRecord, SqliteStoreConfig, TableDigest,
 };
 
 /// Embedded SQLite cold-storage schema migration script (`0001_init.sql`).
@@ -459,6 +459,7 @@ impl ServerStore for SqliteStore {
             }
         }
 
+        let local_part = extract_uid_local_part(&req.account.uid)?;
         let mut conn = self
             .writer
             .lock()
@@ -469,16 +470,19 @@ impl ServerStore for SqliteStore {
 
         let existing: Option<String> = tx
             .query_row(
-                "SELECT uid FROM accounts WHERE uid = ?1",
-                params![req.account.uid],
+                "SELECT uid FROM accounts
+                 WHERE uid = ?1
+                    OR (CASE WHEN instr(uid, '@') > 0 THEN substr(uid, 1, instr(uid, '@') - 1) ELSE uid END) = ?2
+                 LIMIT 1",
+                params![req.account.uid, local_part],
                 |r| r.get(0),
             )
             .optional()
             .map_err(|e| ServerError::Storage(format!("check account exists failed: {e}")))?;
-        if existing.is_some() {
+        if let Some(existing_uid) = existing {
             return Err(ServerError::Conflict(format!(
-                "account '{}' already exists",
-                req.account.uid
+                "username '{}' is already registered on this node as '{}'",
+                local_part, existing_uid
             )));
         }
 
@@ -551,6 +555,47 @@ impl ServerStore for SqliteStore {
                 )
                 .optional()
                 .map_err(|e| ServerError::Storage(format!("get_account failed: {e}")))?;
+
+            match row {
+                Some((uid, root_pubkey, status, created_at, updated_at)) => {
+                    let st = u8::try_from(status)
+                        .map_err(|_| ServerError::Storage(format!("invalid status {status}")))?;
+                    Ok(Some(AccountRecord {
+                        uid,
+                        root_pubkey,
+                        status: AccountStatus::from_u8(st)?,
+                        created_at: from_i64(created_at, "accounts.created_at")?,
+                        updated_at: from_i64(updated_at, "accounts.updated_at")?,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn get_account_by_local_part(&self, local_part: &str) -> Result<Option<AccountRecord>, ServerError> {
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT uid, root_pubkey, status, created_at, updated_at
+                     FROM accounts
+                     WHERE (CASE WHEN instr(uid, '@') > 0 THEN substr(uid, 1, instr(uid, '@') - 1) ELSE uid END) = ?1
+                     LIMIT 1",
+                    params![local_part],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| {
+                    ServerError::Storage(format!("get_account_by_local_part failed: {e}"))
+                })?;
 
             match row {
                 Some((uid, root_pubkey, status, created_at, updated_at)) => {

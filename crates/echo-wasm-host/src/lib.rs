@@ -142,36 +142,282 @@ impl WasmModSandbox {
             )));
         }
 
-        // Reference built-in `/poll` guest handler demonstrating declarative card JSON output.
-        let output = if cmd == "/poll" {
-            let parts: Vec<&str> = args
-                .split('|')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.len() < 3 {
-                return Err(WasmHostError::InvalidArg(
-                    "usage: /poll Question | Option1 | Option2".into(),
-                ));
+        // Built-in sandboxed guest handlers producing strictly validated declarative card JSON.
+        let output = match cmd {
+            "/poll" => {
+                let parts: Vec<&str> = args
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.len() < 3 {
+                    return Err(WasmHostError::InvalidArg(
+                        "usage: /poll Question | Option1 | Option2".into(),
+                    ));
+                }
+                serde_json::json!({
+                    "card_type": "org.echo.card.poll.v1",
+                    "question": parts[0],
+                    "options": parts[1..],
+                })
+                .to_string()
             }
-            let card = serde_json::json!({
-                "card_type": "org.echo.card.poll.v1",
-                "question": parts[0],
-                "options": parts[1..],
-            });
-            card.to_string()
-        } else {
-            serde_json::json!({
+            "/todo" => {
+                let parts: Vec<&str> = args
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.len() < 2 {
+                    return Err(WasmHostError::InvalidArg(
+                        "usage: /todo Title | Task1 | Task2".into(),
+                    ));
+                }
+                serde_json::json!({
+                    "card_type": "org.echo.card.todo.v1",
+                    "title": parts[0],
+                    "tasks": parts[1..],
+                })
+                .to_string()
+            }
+            "/meet" => {
+                let parts: Vec<&str> = args
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.len() < 2 {
+                    return Err(WasmHostError::InvalidArg(
+                        "usage: /meet Topic | Time | Location".into(),
+                    ));
+                }
+                let location = parts.get(2).copied().unwrap_or("ECHO 加密通话");
+                serde_json::json!({
+                    "card_type": "org.echo.card.meeting.v1",
+                    "topic": parts[0],
+                    "time": parts[1],
+                    "location": location,
+                })
+                .to_string()
+            }
+            "/calc" => {
+                let expr = args.trim();
+                if expr.is_empty() || expr.len() > 256 {
+                    return Err(WasmHostError::InvalidArg(
+                        "usage: /calc (12 + 8) * 3.5".into(),
+                    ));
+                }
+                let result = eval_safe_arithmetic(expr)?;
+                let formatted = format_calc_result(result);
+                serde_json::json!({
+                    "card_type": "org.echo.card.calc.v1",
+                    "expression": expr,
+                    "result": formatted,
+                })
+                .to_string()
+            }
+            "/roll" => {
+                let trimmed = args.trim();
+                if trimmed.contains('|') {
+                    let candidates: Vec<&str> = trimmed
+                        .split('|')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if candidates.len() < 2 {
+                        return Err(WasmHostError::InvalidArg(
+                            "usage: /roll OptionA | OptionB | OptionC or /roll 2d6".into(),
+                        ));
+                    }
+                    let idx = csprng_u32()? as usize % candidates.len();
+                    serde_json::json!({
+                        "card_type": "org.echo.card.dice.v1",
+                        "mode": "draw",
+                        "candidates": candidates,
+                        "winner": candidates[idx],
+                    })
+                    .to_string()
+                } else {
+                    let spec = if trimmed.is_empty() { "1d6" } else { trimmed };
+                    let (count, sides) = parse_dice_spec(spec)?;
+                    let mut rolls = Vec::with_capacity(count as usize);
+                    let mut total: u64 = 0;
+                    for _ in 0..count {
+                        let v = (csprng_u32()? % sides) + 1;
+                        total = total.saturating_add(u64::from(v));
+                        rolls.push(v);
+                    }
+                    serde_json::json!({
+                        "card_type": "org.echo.card.dice.v1",
+                        "mode": "dice",
+                        "spec": format!("{count}d{sides}"),
+                        "rolls": rolls,
+                        "total": total,
+                    })
+                    .to_string()
+                }
+            }
+            _ => serde_json::json!({
                 "mod_id": self.manifest.id,
                 "cmd": cmd,
                 "args": args,
             })
-            .to_string()
+            .to_string(),
         };
 
         validate_declarative_card_json(&output)?;
         Ok(output)
     }
+}
+
+fn csprng_u32() -> Result<u32, WasmHostError> {
+    let mut buf = [0u8; 4];
+    getrandom::getrandom(&mut buf)
+        .map_err(|e| WasmHostError::InvalidArg(format!("csprng failed: {e}")))?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn parse_dice_spec(spec: &str) -> Result<(u32, u32), WasmHostError> {
+    let lower = spec.trim().to_ascii_lowercase();
+    let Some((lhs, rhs)) = lower.split_once('d') else {
+        return Err(WasmHostError::InvalidArg(
+            "usage: /roll 2d6 or /roll OptionA | OptionB".into(),
+        ));
+    };
+    let count: u32 = if lhs.is_empty() {
+        1
+    } else {
+        lhs.parse()
+            .map_err(|_| WasmHostError::InvalidArg("invalid dice count".into()))?
+    };
+    let sides: u32 = rhs
+        .parse()
+        .map_err(|_| WasmHostError::InvalidArg("invalid dice sides".into()))?;
+    if !(1..=20).contains(&count) || !(2..=1000).contains(&sides) {
+        return Err(WasmHostError::InvalidArg(
+            "dice bounds: 1..=20 dice with 2..=1000 sides".into(),
+        ));
+    }
+    Ok((count, sides))
+}
+
+fn format_calc_result(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-10 && v.abs() < 1e15 {
+        format!("{}", v.round() as i64)
+    } else {
+        let s = format!("{v:.8}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// Pure offline recursive-descent arithmetic evaluator (`+ - * / % ( )`), zero `eval`, bounded depth.
+fn eval_safe_arithmetic(expr: &str) -> Result<f64, WasmHostError> {
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        depth: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.bytes.get(self.pos).copied()
+        }
+        fn parse_expr(&mut self) -> Result<f64, WasmHostError> {
+            let mut val = self.parse_term()?;
+            while let Some(op) = self.peek() {
+                if op == b'+' || op == b'-' {
+                    self.pos += 1;
+                    let rhs = self.parse_term()?;
+                    val = if op == b'+' { val + rhs } else { val - rhs };
+                } else {
+                    break;
+                }
+            }
+            Ok(val)
+        }
+        fn parse_term(&mut self) -> Result<f64, WasmHostError> {
+            let mut val = self.parse_factor()?;
+            while let Some(op) = self.peek() {
+                if op == b'*' || op == b'/' || op == b'%' {
+                    self.pos += 1;
+                    let rhs = self.parse_factor()?;
+                    if (op == b'/' || op == b'%') && rhs.abs() < 1e-15 {
+                        return Err(WasmHostError::InvalidArg("division by zero".into()));
+                    }
+                    val = match op {
+                        b'*' => val * rhs,
+                        b'/' => val / rhs,
+                        _ => val % rhs,
+                    };
+                } else {
+                    break;
+                }
+            }
+            Ok(val)
+        }
+        fn parse_factor(&mut self) -> Result<f64, WasmHostError> {
+            self.depth += 1;
+            if self.depth > 32 {
+                return Err(WasmHostError::QuotaExceeded(
+                    "expression nesting depth exceeded".into(),
+                ));
+            }
+            let res = match self.peek() {
+                Some(b'+') => {
+                    self.pos += 1;
+                    self.parse_factor()
+                }
+                Some(b'-') => {
+                    self.pos += 1;
+                    Ok(-self.parse_factor()?)
+                }
+                Some(b'(') => {
+                    self.pos += 1;
+                    let inner = self.parse_expr()?;
+                    if self.peek() != Some(b')') {
+                        return Err(WasmHostError::InvalidArg("unclosed parenthesis".into()));
+                    }
+                    self.pos += 1;
+                    Ok(inner)
+                }
+                Some(b) if b.is_ascii_digit() || b == b'.' => {
+                    let start = self.pos;
+                    while self.pos < self.bytes.len()
+                        && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'.')
+                    {
+                        self.pos += 1;
+                    }
+                    let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| WasmHostError::InvalidArg("invalid number".into()))?;
+                    slice
+                        .parse::<f64>()
+                        .map_err(|_| WasmHostError::InvalidArg(format!("invalid number '{slice}'")))
+                }
+                _ => Err(WasmHostError::InvalidArg(
+                    "unexpected token in arithmetic expression".into(),
+                )),
+            };
+            self.depth -= 1;
+            res
+        }
+    }
+
+    let mut p = Parser {
+        bytes: expr.as_bytes(),
+        pos: 0,
+        depth: 0,
+    };
+    let val = p.parse_expr()?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() || !val.is_finite() {
+        return Err(WasmHostError::InvalidArg("invalid arithmetic expression".into()));
+    }
+    Ok(val)
 }
 
 /// Rejects any dangerous HTML/script patterns in declarative mod output before it reaches UI.
@@ -422,5 +668,53 @@ mod tests {
 
         assert_eq!(echo_wasm_destroy_sandbox(h), EchoStatus::Ok);
         assert_eq!(echo_wasm_destroy_sandbox(h), EchoStatus::ErrInvalidHandle);
+    }
+
+    #[test]
+    fn wasm_builtin_practical_mods_todo_meet_calc_roll() {
+        let manifest = ModManifest {
+            id: "org.echo.mod.suite".into(),
+            name: "Practical Suite".into(),
+            version: "2.1.0".into(),
+            abi_version: ECHO_ABI_VERSION,
+            limits: ModLimits {
+                max_memory_mib: 4,
+                fuel_per_invocation: 100_000,
+            },
+            permissions: ModPermissions {
+                slash_commands: vec![
+                    "/todo".into(),
+                    "/meet".into(),
+                    "/calc".into(),
+                    "/roll".into(),
+                ],
+                custom_card_types: vec![
+                    "org.echo.card.todo.v1".into(),
+                    "org.echo.card.meeting.v1".into(),
+                    "org.echo.card.calc.v1".into(),
+                    "org.echo.card.dice.v1".into(),
+                ],
+                composer_transform: false,
+            },
+        };
+        let Ok(sb) = WasmModSandbox::create(manifest) else {
+            return;
+        };
+
+        let todo = sb.invoke_slash_command("/todo", "Release | Test | Build", 1_000);
+        assert!(todo.as_ref().is_ok_and(|j| j.contains("org.echo.card.todo.v1")));
+
+        let meet = sb.invoke_slash_command("/meet", "PQC Sync | 20:00 | Voice", 1_000);
+        assert!(meet.as_ref().is_ok_and(|j| j.contains("org.echo.card.meeting.v1")));
+
+        let calc = sb.invoke_slash_command("/calc", "(128 + 64) * 2.5 / 4", 1_000);
+        assert!(calc.as_ref().is_ok_and(|j| j.contains("\"result\":\"120\"")));
+        assert!(sb.invoke_slash_command("/calc", "10 / 0", 1_000).is_err());
+
+        let dice = sb.invoke_slash_command("/roll", "2d6", 1_000);
+        assert!(dice.as_ref().is_ok_and(|j| j.contains("\"spec\":\"2d6\"")));
+
+        let draw = sb.invoke_slash_command("/roll", "Alice | Bob | Carol", 1_000);
+        assert!(draw.as_ref().is_ok_and(|j| j.contains("\"mode\":\"draw\"")));
     }
 }

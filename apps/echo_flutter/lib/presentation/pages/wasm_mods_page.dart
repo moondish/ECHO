@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../application/providers.dart';
 import '../widgets/echo_action_button.dart';
+import '../widgets/window_controls_bar.dart';
 
 /// Production WASM Sandbox Mod Manager backed by `libecho_wasm_runtime` (`WasmModSandbox`).
 /// Enforces ABI v2, <= 16 MiB memory ceilings, CPU Fuel budgets, and whitelisted slash commands.
@@ -85,6 +86,9 @@ class _WasmModsPageState extends ConsumerState<WasmModsPage> {
           onPressed: () => Navigator.of(context).maybePop(),
           child: const Icon(Icons.arrow_back),
         ),
+        actions: [
+          EchoWindowControlsRow(tokens: tokens),
+        ],
       ),
       content: (padding) => ListView(
         padding: padding.add(const EdgeInsets.all(20)),

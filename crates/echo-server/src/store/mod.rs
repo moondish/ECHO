@@ -102,6 +102,44 @@ impl Default for RedisStoreConfig {
     }
 }
 
+/// Default BLAKE3 leading-zero PoW difficulty bits (~18 bits = ~0.1–0.3s in native Rust).
+pub const DEFAULT_POW_DIFFICULTY_BITS: u8 = 18;
+
+fn default_login_pow() -> String {
+    "auto".to_owned()
+}
+
+fn default_pow_difficulty_bits() -> u8 {
+    DEFAULT_POW_DIFFICULTY_BITS
+}
+
+/// Validates and extracts the **strictly case-sensitive** local username part from a federated UID.
+///
+/// Examples:
+/// - `"Alice@127.0.0.1:7443"` -> `Ok("Alice")`
+/// - `"alice@localhost:7443"` -> `Ok("alice")` (distinct from `"Alice"`)
+/// - `"Alice@127.0.0.1"` -> `Ok("Alice")` (same local part as `"Alice@127.0.0.1:7443"`)
+pub fn extract_uid_local_part(uid: &str) -> Result<&str, ServerError> {
+    if uid.is_empty() || uid.trim() != uid || uid.chars().any(char::is_whitespace) {
+        return Err(ServerError::InvalidRequest(format!(
+            "invalid uid '{uid}': must not be empty or contain whitespace"
+        )));
+    }
+    if let Some((local, host)) = uid.split_once('@') {
+        if local.is_empty() || host.is_empty() || host.contains('@') {
+            return Err(ServerError::InvalidRequest(format!(
+                "invalid federated uid '{uid}': expected '<username>@<node_host>'"
+            )));
+        }
+        Ok(local)
+    } else {
+        Ok(uid)
+    }
+}
+
+/// Maximum operator-configurable BLAKE3 leading-zero PoW difficulty bits.
+pub const MAX_POW_DIFFICULTY_BITS: u8 = 32;
+
 /// Authentication & anti-abuse configuration (`[auth]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthStoreConfig {
@@ -111,6 +149,18 @@ pub struct AuthStoreConfig {
     pub email_dedup: EmailDedupMode,
     /// Registration proof-of-work policy (`"off"`, `"auto"`, `"always"`).
     pub registration_pow: String,
+    /// Login proof-of-work policy (`"off"`, `"auto"`, `"always"`), configurable by node operator.
+    #[serde(default = "default_login_pow")]
+    pub login_pow: String,
+    /// Default BLAKE3 leading-zero difficulty bits when PoW is enabled (`0..=32`, default `18`).
+    #[serde(default = "default_pow_difficulty_bits")]
+    pub pow_difficulty_bits: u8,
+    /// Optional registration-specific PoW difficulty bits (`0..=32`) overriding `pow_difficulty_bits`.
+    #[serde(default)]
+    pub registration_pow_bits: Option<u8>,
+    /// Optional login-specific PoW difficulty bits (`0..=32`) overriding `pow_difficulty_bits`.
+    #[serde(default)]
+    pub login_pow_bits: Option<u8>,
 }
 
 impl Default for AuthStoreConfig {
@@ -119,7 +169,27 @@ impl Default for AuthStoreConfig {
             email_verification: false,
             email_dedup: EmailDedupMode::Off,
             registration_pow: "auto".to_owned(),
+            login_pow: default_login_pow(),
+            pow_difficulty_bits: default_pow_difficulty_bits(),
+            registration_pow_bits: None,
+            login_pow_bits: None,
         }
+    }
+}
+
+impl AuthStoreConfig {
+    /// Effective operator-configured base PoW difficulty bits for registration.
+    pub fn effective_registration_pow_bits(&self) -> u8 {
+        self.registration_pow_bits
+            .unwrap_or(self.pow_difficulty_bits)
+            .min(MAX_POW_DIFFICULTY_BITS)
+    }
+
+    /// Effective operator-configured base PoW difficulty bits for login.
+    pub fn effective_login_pow_bits(&self) -> u8 {
+        self.login_pow_bits
+            .unwrap_or(self.pow_difficulty_bits)
+            .min(MAX_POW_DIFFICULTY_BITS)
     }
 }
 
@@ -225,7 +295,41 @@ impl StoreConfig {
                     };
                 }
                 ("auth", "registration_pow") => {
-                    cfg.auth.registration_pow = parse_toml_string(val)?;
+                    let mode = parse_toml_string(val)?;
+                    validate_pow_mode_str("auth.registration_pow", &mode)?;
+                    cfg.auth.registration_pow = mode;
+                }
+                ("auth", "login_pow") => {
+                    let mode = parse_toml_string(val)?;
+                    validate_pow_mode_str("auth.login_pow", &mode)?;
+                    cfg.auth.login_pow = mode;
+                }
+                ("auth", "pow_difficulty_bits") => {
+                    let raw = parse_toml_u32(val, "pow_difficulty_bits")?;
+                    if raw > u32::from(MAX_POW_DIFFICULTY_BITS) {
+                        return Err(ServerError::InvalidRequest(format!(
+                            "auth.pow_difficulty_bits ({raw}) must be within 0..={MAX_POW_DIFFICULTY_BITS}"
+                        )));
+                    }
+                    cfg.auth.pow_difficulty_bits = raw as u8;
+                }
+                ("auth", "registration_pow_bits") => {
+                    let raw = parse_toml_u32(val, "registration_pow_bits")?;
+                    if raw > u32::from(MAX_POW_DIFFICULTY_BITS) {
+                        return Err(ServerError::InvalidRequest(format!(
+                            "auth.registration_pow_bits ({raw}) must be within 0..={MAX_POW_DIFFICULTY_BITS}"
+                        )));
+                    }
+                    cfg.auth.registration_pow_bits = Some(raw as u8);
+                }
+                ("auth", "login_pow_bits") => {
+                    let raw = parse_toml_u32(val, "login_pow_bits")?;
+                    if raw > u32::from(MAX_POW_DIFFICULTY_BITS) {
+                        return Err(ServerError::InvalidRequest(format!(
+                            "auth.login_pow_bits ({raw}) must be within 0..={MAX_POW_DIFFICULTY_BITS}"
+                        )));
+                    }
+                    cfg.auth.login_pow_bits = Some(raw as u8);
                 }
                 (sec, k) => {
                     return Err(ServerError::InvalidRequest(format!(
@@ -237,6 +341,16 @@ impl StoreConfig {
         }
 
         Ok(cfg)
+    }
+}
+
+/// Validates a `[auth]` PoW mode string (`"off"`, `"auto"`, or `"always"`).
+pub fn validate_pow_mode_str(field: &str, mode: &str) -> Result<(), ServerError> {
+    match mode {
+        "off" | "auto" | "always" => Ok(()),
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown {field} '{other}': expected 'off', 'auto', or 'always'"
+        ))),
     }
 }
 
@@ -846,8 +960,11 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
     /// initial componentized PreKeys, and optional encrypted root key backup in ONE transaction.
     fn register_account_bootstrap(&self, req: AccountBootstrapRequest) -> Result<(), ServerError>;
 
-    /// Fetches an account record by `uid`.
+    /// Fetches an account record by exact case-sensitive `uid`.
     fn get_account(&self, uid: &str) -> Result<Option<AccountRecord>, ServerError>;
+
+    /// Fetches an account record by exact case-sensitive local username part (`<user>` before `@`).
+    fn get_account_by_local_part(&self, local_part: &str) -> Result<Option<AccountRecord>, ServerError>;
 
     /// Fetches the OPAQUE verifier envelope for `uid`.
     fn get_opaque_record(&self, uid: &str) -> Result<Option<OpaqueRecordRow>, ServerError>;

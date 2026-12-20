@@ -49,10 +49,10 @@ use zeroize::Zeroizing;
 
 use crate::api::{parse_policy_dto, validate_theme_json, BridgeError, BridgeMultiSelectPolicy};
 use crate::node_client::{
-    delivery_capability_token, mailbox_queue_id, normalize_node_endpoint, split_federated_id,
-    NodeRpcClient, WireAccountBootstrapRequest, WireAccountRecord, WireAccountStatus,
-    WireDeviceRecord, WireNodeRpcRequest, WireNodeRpcResponse, WireOpaqueRecordRow,
-    WirePreKeyRecord, WireRootKeyBackupRow,
+    delivery_capability_token, mailbox_queue_id, normalize_node_endpoint, request_and_solve_pow,
+    split_federated_id, NodeRpcClient, WireAccountBootstrapRequest, WireAccountRecord,
+    WireAccountStatus, WireDeviceRecord, WireNodeRpcRequest, WireNodeRpcResponse,
+    WireOpaqueRecordRow, WirePowAction, WirePreKeyRecord, WireRootKeyBackupRow,
 };
 
 // Hardened Argon2id parameters balanced for responsive interactive desktop/mobile login
@@ -431,6 +431,20 @@ pub enum BridgeRequest {
     },
     /// Returns live adaptive overlay routing telemetry.
     GetRouteStatus,
+    /// Returns the live vector topology graph showing how `account_id` connects to every contact & group.
+    GetTopologyGraph {
+        /// Owning account ID.
+        account_id: String,
+    },
+    /// Toggles multi-hop member relay forwarding for a PQ-MLS group conversation.
+    GroupSetRelay {
+        /// Owning account ID.
+        account_id: String,
+        /// Target group conversation ID.
+        conversation_id: String,
+        /// Whether group members automatically hop-forward messages to unreached members.
+        enabled: bool,
+    },
     /// Updates active `TopologyPolicy`.
     SetTopologyPolicy {
         /// Mode string (`auto`, `preferDirect`, `meshMultiHop`, `tree`, `hybrid`).
@@ -494,6 +508,60 @@ pub struct RegistrationResultDto {
     pub account: AccountViewDto,
     /// 24-word BIP-39 recovery mnemonic (shown once for offline backup).
     pub mnemonic24_words: Vec<String>,
+}
+
+/// Single vertex in the live vector topology graph returned by `get_topology_graph`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyNodeDto {
+    /// Stable node identifier (`me`, `server:<host>`, `peer:<uid>`, `group:<id>`).
+    pub id: String,
+    /// Primary display label.
+    pub label: String,
+    /// Secondary detail (node host, RTT, epoch/member count).
+    pub subtitle: String,
+    /// Node category (`self`, `home_node`, `remote_node`, `peer`, `group`).
+    pub kind: String,
+    /// Live reachability indicator.
+    pub online: bool,
+    /// Real measured RTT in ms if available.
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+}
+
+/// Directed link in the live vector topology graph returned by `get_topology_graph`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyEdgeDto {
+    /// Source node ID.
+    pub from: String,
+    /// Destination node ID.
+    pub to: String,
+    /// Edge category (`home_relay`, `federation`, `direct`, `group_hop`, `group_member`).
+    pub kind: String,
+    /// Short plain-text label rendered on the canvas edge.
+    pub label: String,
+    /// Hop step index (`1`, `2`, ...) for multi-hop forwarding chains.
+    pub hop_index: u8,
+}
+
+/// Live vector topology graph showing exact connection paths to every contact and group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyGraphDto {
+    /// Local account ID.
+    pub account_id: String,
+    /// Home `echo-server` node host.
+    pub home_node_host: String,
+    /// Active routing policy label.
+    pub topology_mode: String,
+    /// Active 4-tier power/mesh policy label.
+    pub power_policy: String,
+    /// Configured multi-hop TTL limit.
+    pub max_hops: u8,
+    /// Total bytes relayed for group/mesh multi-hop forwarding.
+    pub forwarded_bytes: u64,
+    /// Graph vertices.
+    pub nodes: Vec<TopologyNodeDto>,
+    /// Directed graph edges.
+    pub edges: Vec<TopologyEdgeDto>,
 }
 
 /// Read-only route status snapshot returned across FFI.
@@ -616,7 +684,10 @@ pub struct MessageViewDto {
     /// Optional last-edited timestamp in Unix ms.
     #[serde(default)]
     pub edited_at_ms: Option<i64>,
-    /// Optional peer read-receipt timestamp in Unix ms.
+    /// Optional peer delivery-receipt timestamp in Unix ms (`已送达`).
+    #[serde(default)]
+    pub delivered_at_ms: Option<i64>,
+    /// Optional peer read-receipt timestamp in Unix ms (`已读`).
     #[serde(default)]
     pub read_at_ms: Option<i64>,
     /// Optional validated WASM declarative card JSON.
@@ -628,6 +699,13 @@ pub struct MessageViewDto {
     /// Optional forwarded-from display label.
     #[serde(default)]
     pub forwarded_from: Option<String>,
+    /// Observed multi-hop member relay path for group messages (`[origin, relay1, ..., receiver]`).
+    #[serde(default)]
+    pub relay_path: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// PQ-MLS group roster and epoch summary returned by `get_group_info`.
@@ -643,6 +721,9 @@ pub struct GroupInfoDto {
     pub members: Vec<String>,
     /// Group announcement text.
     pub announcement: String,
+    /// Whether group members automatically perform multi-hop message relay forwarding.
+    #[serde(default = "default_true")]
+    pub relay_enabled: bool,
 }
 
 /// Active or ringing SFrame E2EE call session returned across FFI.
@@ -808,6 +889,8 @@ struct PersistedConversationMeta {
     group_members: Vec<String>,
     #[serde(default)]
     group_announcement: String,
+    #[serde(default = "default_true")]
+    group_relay_enabled: bool,
     crypto_policy: BridgeMultiSelectPolicy,
 }
 
@@ -829,6 +912,8 @@ struct StoredMessageMeta {
     #[serde(default)]
     edited_at_ms: Option<i64>,
     #[serde(default)]
+    delivered_at_ms: Option<i64>,
+    #[serde(default)]
     read_at_ms: Option<i64>,
     #[serde(default)]
     wasm_card_json: Option<String>,
@@ -836,13 +921,15 @@ struct StoredMessageMeta {
     wasm_mod_id: Option<String>,
     #[serde(default)]
     forwarded_from: Option<String>,
+    #[serde(default)]
+    relay_path: Vec<String>,
 }
 
 /// E2EE control / rich-feature extension payload embedded inside `ECI3` envelopes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WireExtPayload {
-    /// Control kind: `""` (normal), `"edit"`, `"recall"`, `"read_receipt"`, `"typing"`,
-    /// `"chunk_part"`, `"group_commit"`, `"call_signal"`, `"wasm_card"`.
+    /// Control kind: `""` (normal), `"edit"`, `"recall"`, `"delivery_receipt"`, `"read_receipt"`,
+    /// `"typing"`, `"chunk_part"`, `"group_commit"`, `"call_signal"`, `"wasm_card"`.
     #[serde(default)]
     kind: String,
     #[serde(default)]
@@ -881,6 +968,16 @@ struct WireExtPayload {
     wasm_card_json: Option<String>,
     #[serde(default)]
     forwarded_from: Option<String>,
+    #[serde(default)]
+    origin_sender_uid: Option<String>,
+    #[serde(default)]
+    relay_path: Vec<String>,
+    #[serde(default)]
+    hop_count: u8,
+    #[serde(default)]
+    max_hops: u8,
+    #[serde(default)]
+    group_relay_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1434,12 +1531,22 @@ impl ProductionEngine {
                 if !is_group {
                     split_federated_id(peer_trimmed)?;
                 }
-                let peer_lower = peer_trimmed.to_ascii_lowercase();
+                let peer_key = if is_group {
+                    peer_trimmed.to_ascii_lowercase()
+                } else {
+                    peer_trimmed.to_owned()
+                };
                 if let Some(existing) = acc.meta.conversations.iter_mut().find(|c| {
-                    c.is_group == is_group
-                        && (c.peer_id.to_ascii_lowercase() == peer_lower
-                            || (c.peer_id.is_empty()
-                                && c.title.to_ascii_lowercase() == peer_lower))
+                    if c.is_group != is_group {
+                        return false;
+                    }
+                    if is_group {
+                        c.peer_id.to_ascii_lowercase() == peer_key
+                            || (c.peer_id.is_empty() && c.title.to_ascii_lowercase() == peer_key)
+                    } else {
+                        c.peer_id == peer_key
+                            || (c.peer_id.is_empty() && c.title == peer_key)
+                    }
                 }) {
                     if existing.peer_id.is_empty() {
                         existing.peer_id = peer_trimmed.to_owned();
@@ -1463,13 +1570,7 @@ impl ProductionEngine {
                 };
                 let default_policy = default_balanced_dto()?;
                 let init_members = if is_group {
-                    let mut m = vec![acc.meta.account_id.clone()];
-                    if peer_trimmed.contains('@')
-                        && !peer_trimmed.eq_ignore_ascii_case(&acc.meta.account_id)
-                    {
-                        m.push(peer_trimmed.to_owned());
-                    }
-                    m
+                    vec![acc.meta.account_id.clone()]
                 } else {
                     Vec::new()
                 };
@@ -1490,6 +1591,7 @@ impl ProductionEngine {
                     group_epoch: 0,
                     group_members: init_members,
                     group_announcement: String::new(),
+                    group_relay_enabled: true,
                     crypto_policy: default_policy,
                 };
                 let dto = conv_to_dto(&meta, &route, false);
@@ -1883,6 +1985,14 @@ impl ProductionEngine {
                 to_json(serde_json::json!({ "ok": true }))
             }
             BridgeRequest::GetRouteStatus => to_json(self.current_route_status()),
+            BridgeRequest::GetTopologyGraph { account_id } => {
+                to_json(self.build_topology_graph(&account_id)?)
+            }
+            BridgeRequest::GroupSetRelay {
+                account_id,
+                conversation_id,
+                enabled,
+            } => to_json(self.group_set_relay(&account_id, &conversation_id, enabled)?),
             BridgeRequest::SetTopologyPolicy { mode, max_hops } => {
                 let (pol, badge) = match mode.as_str() {
                     "preferDirect" => (TopologyPolicy::PreferDirect, LinkBadge::Direct),
@@ -1956,10 +2066,28 @@ impl ProductionEngine {
                 if action_id.contains("http://") || action_id.contains("https://") {
                     return Err(BridgeError::InvalidArg("模组动作禁止携带外部 URL".into()));
                 }
+                let detail = if let Some(rest) = action_id.strip_prefix("vote:") {
+                    let choice = rest.split_once(':').map_or(rest, |(_, v)| v);
+                    format!("已记录投票选择：{choice}")
+                } else if let Some(rest) = action_id.strip_prefix("todo:toggle:") {
+                    let task = rest.split_once(':').map_or(rest, |(_, v)| v);
+                    format!("已切换任务状态：{task}")
+                } else if let Some(resp) = action_id.strip_prefix("meet:rsvp:") {
+                    let label = match resp {
+                        "accept" => "确认参加",
+                        "tentative" => "待定",
+                        "decline" => "无法参加",
+                        other => other,
+                    };
+                    format!("已响应日程邀约：{label}")
+                } else {
+                    format!("模组 {mod_id} 动作已执行：{action_id}")
+                };
                 to_json(serde_json::json!({
                     "mod_id": mod_id,
                     "action_id": action_id,
-                    "status": "dispatched"
+                    "status": "dispatched",
+                    "message": detail
                 }))
             }
         }
@@ -2037,8 +2165,8 @@ impl ProductionEngine {
         let sealed_keypool = keypool.seal_to_bytes(&SecretBytes32(*vault_key))?;
         let root_pubkey = derive_root_pubkey(&keypool);
 
-        // 5. Bootstrap account, OPAQUE record, component PreKeys & mailbox on home echo-server
-        bootstrap_account_on_node(
+        // 5. Bootstrap account, PoW challenge-response, OPAQUE record, component PreKeys & mailbox on home echo-server
+        let reg_pow_bits = bootstrap_account_on_node(
             host,
             &account_id,
             &device_id,
@@ -2089,6 +2217,7 @@ impl ProductionEngine {
                 group_epoch: 0,
                 group_members: Vec::new(),
                 group_announcement: String::new(),
+                group_relay_enabled: true,
                 crypto_policy: policy_to_dto(&default_policy),
             }],
             devices: vec![DeviceViewDto {
@@ -2125,10 +2254,14 @@ impl ProductionEngine {
         let secret_vk = SecretBytes32(*vault_key);
         let wasm_mods = default_wasm_mods();
         let _ = save_encrypted_json(&acc_dir.join("mods.enc"), &secret_vk, b"ECHO-MODS", &wasm_mods);
+        let pow_desc = match reg_pow_bits {
+            Some(bits) => format!("，并完成服务端工作量证明（{bits} bit BLAKE3）"),
+            None => "（节点未开启注册 PoW）".to_owned(),
+        };
         let audit_log = vec![SecurityAuditEntryDto {
             ts_ms: created_ts,
             category: "auth".to_owned(),
-            summary: format!("账号 {account_id} 完成 OPAQUE 零知识注册并初始化四维抗量子密钥池"),
+            summary: format!("账号 {account_id} 完成 OPAQUE 零知识注册并初始化四维抗量子密钥池{pow_desc}"),
         }];
         let _ = save_encrypted_json(&acc_dir.join("audit.enc"), &secret_vk, b"ECHO-AUDIT", &audit_log);
         self.unlocked.insert(
@@ -2169,8 +2302,14 @@ impl ProductionEngine {
         }
         let acc_dir = self.account_dir(trimmed);
         let mut meta = load_account_meta(&acc_dir).map_err(|_| {
-            BridgeError::InvalidArg(format!("本机未找到账号 {trimmed}，请先注册或通过助记词恢复"))
+            BridgeError::InvalidArg(format!("本机未找到账号 {trimmed}，请先注册或通过助记词恢复（账号严格区分大小写）"))
         })?;
+        if meta.account_id != trimmed {
+            return Err(BridgeError::InvalidArg(format!(
+                "账号大小写不匹配（严格区分大小写）：输入 '{trimmed}'，本机记录为 '{}'",
+                meta.account_id
+            )));
+        }
 
         // Run full 3-step zero-knowledge OPAQUE verification
         let (c_state, start_msg) = opaque_client_start(trimmed)?;
@@ -2219,6 +2358,9 @@ impl ProductionEngine {
             save_account_meta(&acc_dir, &meta)?;
         }
 
+        // Submit server-side login PoW challenge-response (honors node operator's login_pow policy)
+        let login_pow_bits = verify_login_pow_on_node(&meta.node_host, &meta.account_id)?;
+
         let dto = AccountViewDto {
             account_id: meta.account_id.clone(),
             display_name: meta.display_name.clone(),
@@ -2227,24 +2369,23 @@ impl ProductionEngine {
         };
         let secret_vk = SecretBytes32(vault_key);
         let msg_meta = load_encrypted_msg_meta(&acc_dir, &secret_vk);
-        let wasm_mods = load_encrypted_json::<Vec<InstalledWasmMod>>(
-            &acc_dir.join("mods.enc"),
-            &secret_vk,
-            b"ECHO-MODS",
-        )
-        .unwrap_or_else(default_wasm_mods);
+        let wasm_mods = load_and_merge_wasm_mods(&acc_dir, &secret_vk);
         let mut audit_log = load_encrypted_json::<Vec<SecurityAuditEntryDto>>(
             &acc_dir.join("audit.enc"),
             &secret_vk,
             b"ECHO-AUDIT",
         )
         .unwrap_or_default();
+        let login_pow_desc = match login_pow_bits {
+            Some(bits) => format!("，通过服务端登录工作量证明（{bits} bit BLAKE3）"),
+            None => "（节点未开启登录 PoW）".to_owned(),
+        };
         push_audit_entry(
             &mut audit_log,
             &acc_dir,
             &secret_vk,
             "auth",
-            format!("OPAQUE 零知识登录并解锁 SQLCipher 金库 ({trimmed})"),
+            format!("OPAQUE 零知识登录并解锁 SQLCipher 金库 ({trimmed}){login_pow_desc}"),
         );
         self.unlocked.insert(
             trimmed.to_owned(),
@@ -2313,12 +2454,7 @@ impl ProductionEngine {
         };
         let secret_vk = SecretBytes32(vault_key);
         let msg_meta = load_encrypted_msg_meta(&acc_dir, &secret_vk);
-        let wasm_mods = load_encrypted_json::<Vec<InstalledWasmMod>>(
-            &acc_dir.join("mods.enc"),
-            &secret_vk,
-            b"ECHO-MODS",
-        )
-        .unwrap_or_else(default_wasm_mods);
+        let wasm_mods = load_and_merge_wasm_mods(&acc_dir, &secret_vk);
         let mut audit_log = load_encrypted_json::<Vec<SecurityAuditEntryDto>>(
             &acc_dir.join("audit.enc"),
             &secret_vk,
@@ -2574,6 +2710,11 @@ impl ProductionEngine {
         let group_members = acc.meta.conversations[conv_idx].group_members.clone();
         let group_title = acc.meta.conversations[conv_idx].title.clone();
         let group_epoch = acc.meta.conversations[conv_idx].group_epoch;
+        let group_relay_enabled = acc.meta.conversations[conv_idx].group_relay_enabled;
+        let max_hops = match self.router.policy() {
+            TopologyPolicy::MeshMultiHop { max_hops } => max_hops.clamp(2, 8),
+            _ => 4,
+        };
         let peer_id = {
             let c = &acc.meta.conversations[conv_idx];
             if !c.peer_id.is_empty() {
@@ -2606,12 +2747,12 @@ impl ProductionEngine {
             None
         };
 
-        let target_peers: Vec<String> = if conversation_id.starts_with("saved-") {
+        let all_group_peers: Vec<String> = if conversation_id.starts_with("saved-") {
             Vec::new()
         } else if is_group {
             group_members
                 .iter()
-                .filter(|m| !m.eq_ignore_ascii_case(&acc.meta.account_id) && m.contains('@'))
+                .filter(|m| m.as_str() != acc.meta.account_id.as_str() && m.contains('@'))
                 .cloned()
                 .collect()
         } else if !peer_id.is_empty() {
@@ -2619,6 +2760,22 @@ impl ProductionEngine {
         } else {
             Vec::new()
         };
+
+        // Topology-aware initial hop fanout for multi-hop group member relaying:
+        // - Tree mode: deliver to 1 reachable next-hop member; members hop-relay down the chain.
+        // - MeshMultiHop mode: seed up to 2 reachable peers so members gossip-relay to the rest.
+        // - Auto / PreferDirect / Hybrid: deliver to all known peers while attaching relay metadata
+        //   so any member can still hop-forward to members unreachable from the sender.
+        let target_fanout: usize = if is_group && group_relay_enabled && all_group_peers.len() > 1 {
+            match self.router.policy() {
+                TopologyPolicy::Tree => 1,
+                TopologyPolicy::MeshMultiHop { .. } => 2,
+                _ => all_group_peers.len(),
+            }
+        } else {
+            all_group_peers.len()
+        };
+        let target_peers = all_group_peers;
 
         if target_peers.is_empty() {
             let mut msg_seed = Zeroizing::new([0u8; 32]);
@@ -2688,10 +2845,12 @@ impl ProductionEngine {
                 reply_to_msg_id: meta_entry.reply_to_msg_id,
                 reply_to_preview: meta_entry.reply_to_preview,
                 edited_at_ms: None,
+                delivered_at_ms: Some(sent_at_ms),
                 read_at_ms: None,
                 wasm_card_json: meta_entry.wasm_card_json,
                 wasm_mod_id: meta_entry.wasm_mod_id,
                 forwarded_from: meta_entry.forwarded_from,
+                relay_path: Vec::new(),
             });
         }
 
@@ -2700,10 +2859,13 @@ impl ProductionEngine {
             .as_ref()
             .is_some_and(|(_, _, data)| data.len() > INLINE_CHUNK_THRESHOLD);
 
-        let mut delivered_any = false;
+        let mut delivered_count = 0usize;
         let mut last_err: Option<BridgeError> = None;
 
         for recipient in &target_peers {
+            if delivered_count >= target_fanout {
+                break;
+            }
             let res = if is_chunked {
                 if let Some((ref name, ref mime, ref data)) = attachment {
                     let chunks: Vec<&[u8]> = data.chunks(INLINE_CHUNK_THRESHOLD).collect();
@@ -2719,6 +2881,24 @@ impl ProductionEngine {
                             group_id: if is_group { Some(peer_id.clone()) } else { None },
                             group_title: if is_group { Some(group_title.clone()) } else { None },
                             group_epoch,
+                            group_members: if is_group {
+                                group_members.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            origin_sender_uid: if is_group {
+                                Some(acc.meta.account_id.clone())
+                            } else {
+                                None
+                            },
+                            relay_path: if is_group {
+                                vec![acc.meta.account_id.clone()]
+                            } else {
+                                Vec::new()
+                            },
+                            hop_count: 0,
+                            max_hops: if is_group { max_hops } else { 0 },
+                            group_relay_enabled: is_group && group_relay_enabled,
                             ..WireExtPayload::default()
                         };
                         let part_msg_id = format!("{msg_id}:p{idx}");
@@ -2751,6 +2931,12 @@ impl ProductionEngine {
                     ext_to_send.group_id = Some(peer_id.clone());
                     ext_to_send.group_title = Some(group_title.clone());
                     ext_to_send.group_epoch = group_epoch;
+                    ext_to_send.group_members = group_members.clone();
+                    ext_to_send.origin_sender_uid = Some(acc.meta.account_id.clone());
+                    ext_to_send.relay_path = vec![acc.meta.account_id.clone()];
+                    ext_to_send.hop_count = 0;
+                    ext_to_send.max_hops = max_hops;
+                    ext_to_send.group_relay_enabled = group_relay_enabled;
                 }
                 let ext_opt = if is_ext_empty(&ext_to_send) {
                     None
@@ -2775,12 +2961,12 @@ impl ProductionEngine {
             };
 
             match res {
-                Ok(()) => delivered_any = true,
+                Ok(()) => delivered_count = delivered_count.saturating_add(1),
                 Err(e) => last_err = Some(e),
             }
         }
 
-        if !delivered_any {
+        if delivered_count == 0 {
             if let Some(e) = last_err {
                 return Err(e);
             }
@@ -2798,6 +2984,11 @@ impl ProductionEngine {
             })
             .map_err(|e| BridgeError::Io(e.to_string()))?;
 
+        let local_relay_path = if is_group {
+            vec![acc.meta.account_id.clone()]
+        } else {
+            Vec::new()
+        };
         let meta_entry = StoredMessageMeta {
             attachment_ref: local_attachment_meta.as_ref().map(|x| x.0.clone()),
             attachment_name: local_attachment_meta.as_ref().map(|x| x.1.clone()),
@@ -2808,6 +2999,7 @@ impl ProductionEngine {
             wasm_card_json: extra_ext.as_ref().and_then(|e| e.wasm_card_json.clone()),
             wasm_mod_id: extra_ext.as_ref().and_then(|e| e.wasm_mod_id.clone()),
             forwarded_from: extra_ext.as_ref().and_then(|e| e.forwarded_from.clone()),
+            relay_path: local_relay_path,
             ..StoredMessageMeta::default()
         };
         if has_rich_meta(&meta_entry) {
@@ -2838,10 +3030,12 @@ impl ProductionEngine {
             reply_to_msg_id: meta_entry.reply_to_msg_id,
             reply_to_preview: meta_entry.reply_to_preview,
             edited_at_ms: None,
+            delivered_at_ms: None,
             read_at_ms: None,
             wasm_card_json: meta_entry.wasm_card_json,
             wasm_mod_id: meta_entry.wasm_mod_id,
             forwarded_from: meta_entry.forwarded_from,
+            relay_path: meta_entry.relay_path,
         })
     }
 
@@ -3147,7 +3341,59 @@ impl ProductionEngine {
             epoch: conv.group_epoch,
             members,
             announcement: conv.group_announcement.clone(),
+            relay_enabled: conv.group_relay_enabled,
         })
+    }
+
+    fn group_set_relay(
+        &mut self,
+        account_id: &str,
+        conversation_id: &str,
+        enabled: bool,
+    ) -> Result<GroupInfoDto, BridgeError> {
+        let (info, ext) = {
+            let acc = self.unlocked.get_mut(account_id).ok_or_else(|| {
+                BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
+            })?;
+            let conv = acc
+                .meta
+                .conversations
+                .iter_mut()
+                .find(|c| c.id == conversation_id && c.is_group)
+                .ok_or_else(|| BridgeError::InvalidArg(format!("未找到群会话 {conversation_id}")))?;
+            conv.group_relay_enabled = enabled;
+            let info = GroupInfoDto {
+                conversation_id: conv.id.clone(),
+                title: conv.title.clone(),
+                epoch: conv.group_epoch,
+                members: conv.group_members.clone(),
+                announcement: conv.group_announcement.clone(),
+                relay_enabled: conv.group_relay_enabled,
+            };
+            let ext = WireExtPayload {
+                kind: "group_commit".to_owned(),
+                group_id: Some(conv.peer_id.clone()),
+                group_title: Some(conv.title.clone()),
+                group_epoch: conv.group_epoch,
+                group_members: conv.group_members.clone(),
+                group_announcement: Some(conv.group_announcement.clone()),
+                group_relay_enabled: enabled,
+                ..WireExtPayload::default()
+            };
+            save_account_meta(&acc.vault_dir, &acc.meta)?;
+            (info, ext)
+        };
+        let _ = self.send_control_to_conversation(
+            account_id,
+            conversation_id,
+            if enabled {
+                "群消息成员多跳转发已开启"
+            } else {
+                "群消息成员多跳转发已关闭"
+            },
+            &ext,
+        );
+        Ok(info)
     }
 
     fn group_add_member(
@@ -3171,11 +3417,7 @@ impl ProductionEngine {
             if conv.group_members.is_empty() {
                 conv.group_members.push(acc.meta.account_id.clone());
             }
-            if !conv
-                .group_members
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(trimmed))
-            {
+            if !conv.group_members.iter().any(|m| m == trimmed) {
                 conv.group_members.push(trimmed.to_owned());
                 conv.group_epoch = conv.group_epoch.saturating_add(1);
             }
@@ -3201,6 +3443,7 @@ impl ProductionEngine {
                 epoch: conv.group_epoch,
                 members: conv.group_members.clone(),
                 announcement: conv.group_announcement.clone(),
+                relay_enabled: conv.group_relay_enabled,
             };
             let ext = WireExtPayload {
                 kind: "group_commit".to_owned(),
@@ -3209,6 +3452,7 @@ impl ProductionEngine {
                 group_epoch: conv.group_epoch,
                 group_members: conv.group_members.clone(),
                 group_announcement: Some(conv.group_announcement.clone()),
+                group_relay_enabled: conv.group_relay_enabled,
                 ..WireExtPayload::default()
             };
             push_audit_entry(
@@ -3241,7 +3485,7 @@ impl ProductionEngine {
             let acc = self.unlocked.get_mut(account_id).ok_or_else(|| {
                 BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
             })?;
-            if trimmed.eq_ignore_ascii_case(&acc.meta.account_id) {
+            if trimmed == acc.meta.account_id {
                 return Err(BridgeError::InvalidArg("不能移出当前自己账号".into()));
             }
             let conv = acc
@@ -3251,8 +3495,7 @@ impl ProductionEngine {
                 .find(|c| c.id == conversation_id && c.is_group)
                 .ok_or_else(|| BridgeError::InvalidArg(format!("未找到群会话 {conversation_id}")))?;
             let before = conv.group_members.len();
-            conv.group_members
-                .retain(|m| !m.eq_ignore_ascii_case(trimmed));
+            conv.group_members.retain(|m| m != trimmed);
             if conv.group_members.len() == before {
                 return Err(BridgeError::InvalidArg(format!("群内未找到成员 {trimmed}")));
             }
@@ -3279,6 +3522,7 @@ impl ProductionEngine {
                 epoch: conv.group_epoch,
                 members: conv.group_members.clone(),
                 announcement: conv.group_announcement.clone(),
+                relay_enabled: conv.group_relay_enabled,
             };
             let ext = WireExtPayload {
                 kind: "group_commit".to_owned(),
@@ -3287,6 +3531,7 @@ impl ProductionEngine {
                 group_epoch: conv.group_epoch,
                 group_members: conv.group_members.clone(),
                 group_announcement: Some(conv.group_announcement.clone()),
+                group_relay_enabled: conv.group_relay_enabled,
                 ..WireExtPayload::default()
             };
             push_audit_entry(
@@ -3332,6 +3577,7 @@ impl ProductionEngine {
                 epoch: conv.group_epoch,
                 members: conv.group_members.clone(),
                 announcement: conv.group_announcement.clone(),
+                relay_enabled: conv.group_relay_enabled,
             };
             let ext = WireExtPayload {
                 kind: "group_commit".to_owned(),
@@ -3340,6 +3586,7 @@ impl ProductionEngine {
                 group_epoch: conv.group_epoch,
                 group_members: conv.group_members.clone(),
                 group_announcement: Some(trimmed.clone()),
+                group_relay_enabled: conv.group_relay_enabled,
                 ..WireExtPayload::default()
             };
             save_account_meta(&acc.vault_dir, &acc.meta)?;
@@ -3605,50 +3852,156 @@ impl ProductionEngine {
 
             let parsed: serde_json::Value = serde_json::from_str(&raw_out)
                 .map_err(|e| BridgeError::Internal(format!("parse mod json failed: {e}")))?;
-            let (widget_tree, summary) = if parsed["card_type"].as_str() == Some("org.echo.card.poll.v1")
-            {
-                let question = parsed["question"].as_str().unwrap_or("投票").to_owned();
-                let options: Vec<String> = parsed["options"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut children: Vec<serde_json::Value> = vec![
-                    serde_json::json!({
-                        "type": "text",
-                        "value": format!("[WASM 投票] {question}"),
-                        "style": "title"
-                    }),
-                    serde_json::json!({ "type": "divider" }),
-                ];
-                for (i, opt) in options.iter().enumerate() {
-                    children.push(serde_json::json!({
-                        "type": "button",
-                        "label": format!("{}. {opt}", i + 1),
-                        "action_id": format!("vote:{i}:{opt}")
-                    }));
+            let (widget_tree, summary) = match parsed["card_type"].as_str() {
+                Some("org.echo.card.poll.v1") => {
+                    let question = parsed["question"].as_str().unwrap_or("投票").to_owned();
+                    let options: Vec<String> = parsed["options"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut children: Vec<serde_json::Value> = vec![
+                        serde_json::json!({
+                            "type": "text",
+                            "value": format!("[加密投票] {question}"),
+                            "style": "title"
+                        }),
+                        serde_json::json!({ "type": "divider" }),
+                    ];
+                    for (i, opt) in options.iter().enumerate() {
+                        children.push(serde_json::json!({
+                            "type": "button",
+                            "label": format!("{}. {opt}", i + 1),
+                            "action_id": format!("vote:{i}:{opt}")
+                        }));
+                    }
+                    (
+                        serde_json::json!({ "type": "column", "children": children }).to_string(),
+                        format!("[加密投票] {question}"),
+                    )
                 }
-                (
-                    serde_json::json!({ "type": "column", "children": children }).to_string(),
-                    format!("[投票卡片] {question}"),
-                )
-            } else {
-                let text = format!("[{}] {cmd} {args}", installed.manifest.name);
-                (
-                    serde_json::json!({
+                Some("org.echo.card.todo.v1") => {
+                    let title = parsed["title"].as_str().unwrap_or("协作清单").to_owned();
+                    let tasks: Vec<String> = parsed["tasks"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut children: Vec<serde_json::Value> = vec![
+                        serde_json::json!({
+                            "type": "text",
+                            "value": format!("[协作任务] {title}"),
+                            "style": "title"
+                        }),
+                        serde_json::json!({
+                            "type": "text",
+                            "value": format!("共 {} 项待办（点击任务按钮标记确认）", tasks.len()),
+                            "style": "caption"
+                        }),
+                        serde_json::json!({ "type": "progress", "value": 0.0 }),
+                        serde_json::json!({ "type": "divider" }),
+                    ];
+                    for (i, task) in tasks.iter().enumerate() {
+                        children.push(serde_json::json!({
+                            "type": "button",
+                            "label": format!("[ ] {task}"),
+                            "action_id": format!("todo:toggle:{i}:{task}")
+                        }));
+                    }
+                    (
+                        serde_json::json!({ "type": "column", "children": children }).to_string(),
+                        format!("[协作任务] {title}"),
+                    )
+                }
+                Some("org.echo.card.meeting.v1") => {
+                    let topic = parsed["topic"].as_str().unwrap_or("加密会议").to_owned();
+                    let time = parsed["time"].as_str().unwrap_or("待定").to_owned();
+                    let location = parsed["location"].as_str().unwrap_or("ECHO 加密通话").to_owned();
+                    let tree = serde_json::json!({
                         "type": "column",
                         "children": [
-                            { "type": "text", "value": installed.manifest.name, "style": "title" },
+                            { "type": "text", "value": format!("[日程邀约] {topic}"), "style": "title" },
                             { "type": "divider" },
-                            { "type": "text", "value": format!("{cmd} {args}") }
+                            { "type": "text", "value": format!("时间：{time}") },
+                            { "type": "text", "value": format!("地点/方式：{location}"), "style": "caption" },
+                            { "type": "divider" },
+                            {
+                                "type": "row",
+                                "children": [
+                                    { "type": "button", "label": "确认参加", "action_id": "meet:rsvp:accept" },
+                                    { "type": "button", "label": "待定", "action_id": "meet:rsvp:tentative" },
+                                    { "type": "button", "label": "无法参加", "action_id": "meet:rsvp:decline" }
+                                ]
+                            }
                         ]
-                    })
-                    .to_string(),
-                    text,
-                )
+                    });
+                    (tree.to_string(), format!("[日程邀约] {topic} ({time})"))
+                }
+                Some("org.echo.card.calc.v1") => {
+                    let expr = parsed["expression"].as_str().unwrap_or("").to_owned();
+                    let result = parsed["result"].as_str().unwrap_or("0").to_owned();
+                    let tree = serde_json::json!({
+                        "type": "column",
+                        "children": [
+                            { "type": "text", "value": "[离线计算结果]", "style": "caption" },
+                            { "type": "text", "value": format!("{expr} = {result}"), "style": "title" }
+                        ]
+                    });
+                    (tree.to_string(), format!("[计算] {expr} = {result}"))
+                }
+                Some("org.echo.card.dice.v1") => {
+                    let mode = parsed["mode"].as_str().unwrap_or("dice");
+                    if mode == "draw" {
+                        let winner = parsed["winner"].as_str().unwrap_or("").to_owned();
+                        let count = parsed["candidates"].as_array().map_or(0, Vec::len);
+                        let tree = serde_json::json!({
+                            "type": "column",
+                            "children": [
+                                { "type": "text", "value": format!("[公平随机抽签 · 共 {count} 项]"), "style": "caption" },
+                                { "type": "divider" },
+                                { "type": "text", "value": format!("抽中结果：{winner}"), "style": "title" }
+                            ]
+                        });
+                        (tree.to_string(), format!("[抽签结果] {winner}"))
+                    } else {
+                        let spec = parsed["spec"].as_str().unwrap_or("1d6");
+                        let total = parsed["total"].as_u64().unwrap_or(0);
+                        let rolls: Vec<String> = parsed["rolls"]
+                            .as_array()
+                            .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n.to_string())).collect())
+                            .unwrap_or_default();
+                        let tree = serde_json::json!({
+                            "type": "column",
+                            "children": [
+                                { "type": "text", "value": format!("[加密掷骰 · {spec}]"), "style": "caption" },
+                                { "type": "divider" },
+                                { "type": "text", "value": format!("总点数：{total}（明细：{}）", rolls.join(" + ")), "style": "title" }
+                            ]
+                        });
+                        (tree.to_string(), format!("[掷骰 {spec}] 总计 {total}"))
+                    }
+                }
+                _ => {
+                    let text = format!("[{}] {cmd} {args}", installed.manifest.name);
+                    (
+                        serde_json::json!({
+                            "type": "column",
+                            "children": [
+                                { "type": "text", "value": installed.manifest.name, "style": "title" },
+                                { "type": "divider" },
+                                { "type": "text", "value": format!("{cmd} {args}") }
+                            ]
+                        })
+                        .to_string(),
+                        text,
+                    )
+                }
             };
             (widget_tree, summary, installed.manifest.id.clone())
         };
@@ -3912,6 +4265,7 @@ impl ProductionEngine {
                 return Err(e);
             }
         };
+        let can_relay_group = !matches!(self.power_policy, MobilePowerMeshPolicy::Eco);
         let acc = self.unlocked.get_mut(account_id).ok_or_else(|| {
             BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
         })?;
@@ -3923,6 +4277,24 @@ impl ProductionEngine {
         let mut imported = 0usize;
         let mut meta_dirty = false;
         let mut max_seq = acc.meta.last_mailbox_seq;
+        // Outgoing E2EE delivery receipts to dispatch after importing this batch:
+        // (target_sender_uid, is_group, group_id, msg_id, conv_policy_dto)
+        let mut pending_receipts: Vec<(String, bool, Option<String>, String, BridgeMultiSelectPolicy)> =
+            Vec::new();
+        // Multi-hop group relay tasks to forward to unvisited group members:
+        // (next_peers, conv_policy_dto, msg_id, sent_at_ms, body, ttl, reply_id, reply_preview, ext)
+        #[allow(clippy::type_complexity)]
+        let mut pending_relays: Vec<(
+            Vec<String>,
+            BridgeMultiSelectPolicy,
+            String,
+            i64,
+            String,
+            u64,
+            Option<String>,
+            Option<String>,
+            WireExtPayload,
+        )> = Vec::new();
 
         for (seq, outer_bytes) in items {
             max_seq = max_seq.max(seq);
@@ -4013,12 +4385,35 @@ impl ProductionEngine {
                     imported = imported.saturating_add(1);
                     continue;
                 }
+                "delivery_receipt" => {
+                    let delivered_ts = now_ms();
+                    if let Ok(rows) = acc.vault.list_conversation_messages(&conv_id, 500) {
+                        for row in rows {
+                            if row.sender_uid == acc.meta.account_id {
+                                let entry = acc.msg_meta.entry(row.msg_id.clone()).or_default();
+                                if entry.delivered_at_ms.is_none() {
+                                    entry.delivered_at_ms = Some(delivered_ts);
+                                    meta_dirty = true;
+                                }
+                                if ext.target_msg_id.as_deref() == Some(row.msg_id.as_str()) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    imported = imported.saturating_add(1);
+                    continue;
+                }
                 "read_receipt" => {
                     let read_ts = now_ms();
                     if let Ok(rows) = acc.vault.list_conversation_messages(&conv_id, 500) {
                         for row in rows {
                             if row.sender_uid == acc.meta.account_id {
                                 let entry = acc.msg_meta.entry(row.msg_id.clone()).or_default();
+                                if entry.delivered_at_ms.is_none() {
+                                    entry.delivered_at_ms = Some(read_ts);
+                                    meta_dirty = true;
+                                }
                                 if entry.read_at_ms.is_none() {
                                     entry.read_at_ms = Some(read_ts);
                                     meta_dirty = true;
@@ -4072,6 +4467,7 @@ impl ProductionEngine {
                                     conv.title = title.clone();
                                 }
                             }
+                            conv.group_relay_enabled = ext.group_relay_enabled;
                         }
                         conv.last_preview = inner.body.clone();
                         conv.last_message_at_ms = conv.last_message_at_ms.max(inner.sent_at_ms);
@@ -4224,10 +4620,40 @@ impl ProductionEngine {
 
             // Standard message (text, inline attachment, or validated WASM card)
             acc.typing_until_ms.remove(&conv_id);
-            if let Some(conv) = acc.meta.conversations.iter_mut().find(|c| c.id == conv_id) {
-                conv.last_preview = inner.body.clone();
-                conv.last_message_at_ms = conv.last_message_at_ms.max(inner.sent_at_ms);
-                conv.unread_count = conv.unread_count.saturating_add(1);
+            let effective_sender = ext
+                .origin_sender_uid
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&inner.sender_uid)
+                .to_owned();
+
+            // Merge incoming group membership if this is a multi-hop relayed group message
+            let mut merged_group_members: Vec<String> = ext.group_members.clone();
+            if inner.is_group {
+                if let Some(conv) = acc.meta.conversations.iter_mut().find(|c| c.id == conv_id) {
+                    for m in &ext.group_members {
+                        if !conv.group_members.iter().any(|existing| existing == m) {
+                            conv.group_members.push(m.clone());
+                        }
+                    }
+                    for m in &conv.group_members {
+                        if !merged_group_members.iter().any(|existing| existing == m) {
+                            merged_group_members.push(m.clone());
+                        }
+                    }
+                }
+            }
+
+            let mut observed_relay_path = ext.relay_path.clone();
+            if inner.is_group {
+                if observed_relay_path.is_empty() {
+                    observed_relay_path.push(effective_sender.clone());
+                }
+                if observed_relay_path.last().map(String::as_str)
+                    != Some(acc.meta.account_id.as_str())
+                {
+                    observed_relay_path.push(acc.meta.account_id.clone());
+                }
             }
 
             let expires_at_ms = if inner.disappearing_ttl_secs > 0 {
@@ -4242,14 +4668,16 @@ impl ProductionEngine {
 
             let validated_wasm_card = ext
                 .wasm_card_json
+                .clone()
                 .filter(|raw| validate_declarative_card_json(raw).is_ok());
 
             let mut meta_entry = StoredMessageMeta {
-                reply_to_msg_id: inner.reply_to_msg_id,
-                reply_to_preview: inner.reply_to_preview,
+                reply_to_msg_id: inner.reply_to_msg_id.clone(),
+                reply_to_preview: inner.reply_to_preview.clone(),
                 wasm_card_json: validated_wasm_card,
-                wasm_mod_id: ext.wasm_mod_id,
-                forwarded_from: ext.forwarded_from,
+                wasm_mod_id: ext.wasm_mod_id.clone(),
+                forwarded_from: ext.forwarded_from.clone(),
+                relay_path: observed_relay_path.clone(),
                 ..StoredMessageMeta::default()
             };
             if let (Some(att_name), Some(att_bytes)) =
@@ -4271,24 +4699,85 @@ impl ProductionEngine {
             }
 
             let msg_id_for_meta = inner.msg_id.clone();
-            if acc
-                .vault
-                .insert_message(StoredMessage {
-                    msg_id: inner.msg_id,
-                    conversation_id: conv_id,
-                    sender_uid: inner.sender_uid,
+            let inserted_new = matches!(
+                acc.vault.insert_message(StoredMessage {
+                    msg_id: inner.msg_id.clone(),
+                    conversation_id: conv_id.clone(),
+                    sender_uid: effective_sender.clone(),
                     sender_device_id: "remote".to_owned(),
                     sent_at_ms: inner.sent_at_ms,
-                    body: inner.body,
+                    body: inner.body.clone(),
                     expires_at_ms,
-                })
-                .is_ok()
-            {
+                }),
+                Ok(true)
+            );
+            if inserted_new {
+                if let Some(conv) = acc.meta.conversations.iter_mut().find(|c| c.id == conv_id) {
+                    conv.last_preview = inner.body.clone();
+                    conv.last_message_at_ms = conv.last_message_at_ms.max(inner.sent_at_ms);
+                    conv.unread_count = conv.unread_count.saturating_add(1);
+                }
                 if has_rich_meta(&meta_entry) {
-                    acc.msg_meta.insert(msg_id_for_meta, meta_entry);
+                    acc.msg_meta.insert(msg_id_for_meta.clone(), meta_entry);
                     meta_dirty = true;
                 }
                 imported = imported.saturating_add(1);
+
+                // Queue automatic E2EE delivery receipt back to the original sender
+                if effective_sender != acc.meta.account_id && effective_sender.contains('@') {
+                    pending_receipts.push((
+                        effective_sender.clone(),
+                        inner.is_group,
+                        ext.group_id.clone(),
+                        msg_id_for_meta.clone(),
+                        env.policy.clone(),
+                    ));
+                }
+
+                // Multi-hop group member relay: forward to unvisited group members while hop_count < max_hops
+                let conv_relay_on = acc
+                    .meta
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == conv_id)
+                    .map(|c| c.group_relay_enabled)
+                    .unwrap_or(true);
+                let max_hops = ext.max_hops.clamp(1, 8);
+                if inner.is_group
+                    && can_relay_group
+                    && ext.group_relay_enabled
+                    && conv_relay_on
+                    && ext.hop_count < max_hops
+                {
+                    let next_peers: Vec<String> = merged_group_members
+                        .iter()
+                        .filter(|m| {
+                            m.contains('@')
+                                && m.as_str() != acc.meta.account_id.as_str()
+                                && !observed_relay_path.iter().any(|visited| visited == *m)
+                        })
+                        .cloned()
+                        .collect();
+                    if !next_peers.is_empty() {
+                        let mut next_ext = ext.clone();
+                        next_ext.origin_sender_uid = Some(effective_sender.clone());
+                        next_ext.relay_path = observed_relay_path;
+                        next_ext.hop_count = ext.hop_count.saturating_add(1);
+                        next_ext.max_hops = max_hops;
+                        next_ext.group_members = merged_group_members;
+                        pending_relays.push((
+                            next_peers,
+                            env.policy.clone(),
+                            msg_id_for_meta,
+                            inner.sent_at_ms,
+                            inner.body,
+                            inner.disappearing_ttl_secs,
+                            inner.reply_to_msg_id,
+                            inner.reply_to_preview,
+                            next_ext,
+                        ));
+                    }
+                }
             }
         }
 
@@ -4307,6 +4796,74 @@ impl ProductionEngine {
                 },
             );
         }
+
+        // Dispatch queued automatic delivery receipts (best-effort, E2EE sealed)
+        for (sender_uid, is_group, group_id, target_msg_id, policy_dto) in pending_receipts {
+            if let Ok(policy) = parse_policy_dto(&policy_dto) {
+                let receipt_ext = WireExtPayload {
+                    kind: "delivery_receipt".to_owned(),
+                    target_msg_id: Some(target_msg_id),
+                    group_id,
+                    ..WireExtPayload::default()
+                };
+                let _ = deliver_sealed_to_peer(
+                    acc,
+                    &sender_uid,
+                    &policy_dto,
+                    &policy,
+                    &Uuid::now_v7().to_string(),
+                    is_group,
+                    now_ms(),
+                    "[delivered]",
+                    0,
+                    None,
+                    None,
+                    None,
+                    Some(&receipt_ext),
+                );
+            }
+        }
+
+        // Dispatch queued multi-hop group member relays (best-effort, E2EE re-encapsulated per hop)
+        let mut relayed_bytes_batch = 0u64;
+        for (
+            next_peers,
+            policy_dto,
+            msg_id,
+            sent_at_ms,
+            body,
+            ttl,
+            reply_id,
+            reply_preview,
+            relay_ext,
+        ) in pending_relays
+        {
+            if let Ok(policy) = parse_policy_dto(&policy_dto) {
+                for next_peer in &next_peers {
+                    if deliver_sealed_to_peer(
+                        acc,
+                        next_peer,
+                        &policy_dto,
+                        &policy,
+                        &msg_id,
+                        true,
+                        sent_at_ms,
+                        &body,
+                        ttl,
+                        reply_id.clone(),
+                        reply_preview.clone(),
+                        None,
+                        Some(&relay_ext),
+                    )
+                    .is_ok()
+                    {
+                        relayed_bytes_batch =
+                            relayed_bytes_batch.saturating_add(body.len() as u64 + 256);
+                    }
+                }
+            }
+        }
+        self.forwarded_bytes = self.forwarded_bytes.saturating_add(relayed_bytes_batch);
 
         Ok((imported, fetched_count))
     }
@@ -4410,6 +4967,330 @@ impl ProductionEngine {
             tree_role: role.to_owned(),
             forwarded_bytes: self.forwarded_bytes,
         }
+    }
+
+    fn build_topology_graph(&self, account_id: &str) -> Result<TopologyGraphDto, BridgeError> {
+        use std::collections::HashSet;
+
+        let acc = self.unlocked.get(account_id).ok_or_else(|| {
+            BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
+        })?;
+        let home_host = acc.meta.node_host.clone();
+        let home_server_id = format!("server:{home_host}");
+        let policy_label = match self.router.policy() {
+            TopologyPolicy::Auto => "auto",
+            TopologyPolicy::PreferDirect => "preferDirect",
+            TopologyPolicy::MeshMultiHop { .. } => "meshMultiHop",
+            TopologyPolicy::Tree => "tree",
+            TopologyPolicy::Hybrid => "hybrid",
+        };
+        let max_hops = match self.router.policy() {
+            TopologyPolicy::MeshMultiHop { max_hops } => max_hops,
+            _ => 4,
+        };
+        let power_label = match self.power_policy {
+            MobilePowerMeshPolicy::Eco => "eco",
+            MobilePowerMeshPolicy::Smart => "smart",
+            MobilePowerMeshPolicy::AlwaysOnDirect => "alwaysOnDirect",
+            MobilePowerMeshPolicy::FullMeshNode => "fullMeshNode",
+        };
+
+        let mut nodes: Vec<TopologyNodeDto> = Vec::new();
+        let mut node_ids: HashSet<String> = HashSet::new();
+        let mut edges: Vec<TopologyEdgeDto> = Vec::new();
+        let mut edge_keys: HashSet<(String, String, String)> = HashSet::new();
+
+        let mut push_node = |node: TopologyNodeDto| {
+            if node_ids.insert(node.id.clone()) {
+                nodes.push(node);
+            }
+        };
+        let mut push_edge = |from: String, to: String, kind: &str, label: String, hop_index: u8| {
+            if from == to {
+                return;
+            }
+            if edge_keys.insert((from.clone(), to.clone(), kind.to_owned())) {
+                edges.push(TopologyEdgeDto {
+                    from,
+                    to,
+                    kind: kind.to_owned(),
+                    label,
+                    hop_index,
+                });
+            }
+        };
+
+        // 1. Local self node & home echo-server node
+        push_node(TopologyNodeDto {
+            id: "me".to_owned(),
+            label: acc.meta.account_id.clone(),
+            subtitle: host_device_label(),
+            kind: "self".to_owned(),
+            online: true,
+            rtt_ms: Some(0),
+        });
+        let home_rtt_label = match (self.last_node_online, self.last_measured_rtt_ms) {
+            (true, Some(ms)) => format!("{ms} ms"),
+            (true, None) => "在线".to_owned(),
+            (false, _) => "离线".to_owned(),
+        };
+        push_node(TopologyNodeDto {
+            id: home_server_id.clone(),
+            label: home_host.clone(),
+            subtitle: format!("归属节点 · {home_rtt_label}"),
+            kind: "home_node".to_owned(),
+            online: self.last_node_online,
+            rtt_ms: self.last_measured_rtt_ms,
+        });
+        push_edge(
+            "me".to_owned(),
+            home_server_id.clone(),
+            "home_relay",
+            home_rtt_label,
+            1,
+        );
+
+        let home_norm = normalize_node_endpoint(&home_host).unwrap_or_else(|_| home_host.clone());
+
+        // 2. Direct contacts (same-node vs federated remote node)
+        for conv in &acc.meta.conversations {
+            if conv.id.starts_with("saved-") || conv.is_group {
+                continue;
+            }
+            let peer_uid = if !conv.peer_id.is_empty() {
+                conv.peer_id.as_str()
+            } else {
+                continue;
+            };
+            let Ok((_, peer_host)) = split_federated_id(peer_uid) else {
+                continue;
+            };
+            let peer_node_id = format!("peer:{peer_uid}");
+            push_node(TopologyNodeDto {
+                id: peer_node_id.clone(),
+                label: conv.title.clone(),
+                subtitle: peer_uid.to_owned(),
+                kind: "peer".to_owned(),
+                online: self.last_node_online,
+                rtt_ms: self.last_measured_rtt_ms,
+            });
+            let peer_norm =
+                normalize_node_endpoint(peer_host).unwrap_or_else(|_| peer_host.to_owned());
+            if peer_norm == home_norm {
+                if matches!(self.router.policy(), TopologyPolicy::PreferDirect) {
+                    push_edge(
+                        "me".to_owned(),
+                        peer_node_id,
+                        "direct",
+                        "直连优先 / 节点兜底".to_owned(),
+                        1,
+                    );
+                } else {
+                    push_edge(
+                        home_server_id.clone(),
+                        peer_node_id,
+                        "home_relay",
+                        "同节点信箱".to_owned(),
+                        2,
+                    );
+                }
+            } else {
+                let remote_srv_id = format!("server:{peer_host}");
+                push_node(TopologyNodeDto {
+                    id: remote_srv_id.clone(),
+                    label: peer_host.to_owned(),
+                    subtitle: "联邦对端节点".to_owned(),
+                    kind: "remote_node".to_owned(),
+                    online: true,
+                    rtt_ms: None,
+                });
+                push_edge(
+                    "me".to_owned(),
+                    remote_srv_id.clone(),
+                    "federation",
+                    "联邦信封投递".to_owned(),
+                    1,
+                );
+                push_edge(
+                    remote_srv_id,
+                    peer_node_id,
+                    "federation",
+                    "对端信箱".to_owned(),
+                    2,
+                );
+            }
+        }
+
+        // 3. PQ-MLS Groups + Real Observed Multi-Hop Member Relay Chains
+        for conv in &acc.meta.conversations {
+            if !conv.is_group {
+                continue;
+            }
+            let grp_node_id = format!("group:{}", conv.id);
+            let relay_tag = if conv.group_relay_enabled {
+                "多跳转发开"
+            } else {
+                "多跳转发关"
+            };
+            push_node(TopologyNodeDto {
+                id: grp_node_id.clone(),
+                label: conv.title.clone(),
+                subtitle: format!(
+                    "Epoch {} · {} 人 · {relay_tag}",
+                    conv.group_epoch,
+                    conv.group_members.len().max(1)
+                ),
+                kind: "group".to_owned(),
+                online: self.last_node_online,
+                rtt_ms: self.last_measured_rtt_ms,
+            });
+            push_edge(
+                "me".to_owned(),
+                grp_node_id.clone(),
+                "group_member",
+                format!("PQ-MLS E{}", conv.group_epoch),
+                1,
+            );
+
+            let remote_members: Vec<String> = conv
+                .group_members
+                .iter()
+                .filter(|m| m.as_str() != acc.meta.account_id.as_str() && m.contains('@'))
+                .cloned()
+                .collect();
+            for member in &remote_members {
+                let m_id = format!("peer:{member}");
+                let short_name = member.split_once('@').map(|(u, _)| u).unwrap_or(member);
+                push_node(TopologyNodeDto {
+                    id: m_id,
+                    label: short_name.to_owned(),
+                    subtitle: member.clone(),
+                    kind: "peer".to_owned(),
+                    online: self.last_node_online,
+                    rtt_ms: None,
+                });
+            }
+
+            // Extract real observed multi-hop relay paths from messages in this group
+            let mut observed_chains: Vec<Vec<String>> = Vec::new();
+            if let Ok(rows) = acc.vault.list_conversation_messages(&conv.id, 100) {
+                for row in rows.iter().rev() {
+                    if let Some(meta) = acc.msg_meta.get(&row.msg_id) {
+                        if meta.relay_path.len() >= 2 {
+                            observed_chains.push(meta.relay_path.clone());
+                            if observed_chains.len() >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let uid_to_node = |uid: &str| -> String {
+                if uid == acc.meta.account_id {
+                    "me".to_owned()
+                } else {
+                    format!("peer:{uid}")
+                }
+            };
+
+            let mut connected_members: HashSet<String> = HashSet::new();
+            for chain in &observed_chains {
+                for (hop_idx, pair) in chain.windows(2).enumerate() {
+                    let from_id = uid_to_node(&pair[0]);
+                    let to_id = uid_to_node(&pair[1]);
+                    if pair[0] != acc.meta.account_id {
+                        let short = pair[0].split_once('@').map(|(u, _)| u).unwrap_or(&pair[0]);
+                        push_node(TopologyNodeDto {
+                            id: from_id.clone(),
+                            label: short.to_owned(),
+                            subtitle: pair[0].clone(),
+                            kind: "peer".to_owned(),
+                            online: true,
+                            rtt_ms: None,
+                        });
+                    }
+                    if pair[1] != acc.meta.account_id {
+                        let short = pair[1].split_once('@').map(|(u, _)| u).unwrap_or(&pair[1]);
+                        push_node(TopologyNodeDto {
+                            id: to_id.clone(),
+                            label: short.to_owned(),
+                            subtitle: pair[1].clone(),
+                            kind: "peer".to_owned(),
+                            online: true,
+                            rtt_ms: None,
+                        });
+                    }
+                    connected_members.insert(pair[0].clone());
+                    connected_members.insert(pair[1].clone());
+                    let hop_num = (hop_idx + 1).min(255) as u8;
+                    push_edge(
+                        from_id,
+                        to_id,
+                        "group_hop",
+                        format!("第 {hop_num} 跳转发"),
+                        hop_num,
+                    );
+                }
+            }
+
+            // Connect remaining group members according to active routing topology
+            let mut prev_chain_node = grp_node_id.clone();
+            for (idx, member) in remote_members.iter().enumerate() {
+                let m_id = format!("peer:{member}");
+                if connected_members.contains(member) {
+                    push_edge(
+                        grp_node_id.clone(),
+                        m_id,
+                        "group_member",
+                        "群成员".to_owned(),
+                        1,
+                    );
+                    continue;
+                }
+                if conv.group_relay_enabled
+                    && matches!(
+                        self.router.policy(),
+                        TopologyPolicy::Tree | TopologyPolicy::MeshMultiHop { .. }
+                    )
+                    && idx > 0
+                {
+                    let hop_num = (idx + 1).min(max_hops as usize) as u8;
+                    push_edge(
+                        prev_chain_node.clone(),
+                        m_id.clone(),
+                        "group_hop",
+                        format!("计划第 {hop_num} 跳"),
+                        hop_num,
+                    );
+                    prev_chain_node = m_id;
+                } else {
+                    push_edge(
+                        grp_node_id.clone(),
+                        m_id.clone(),
+                        "group_member",
+                        if conv.group_relay_enabled {
+                            "群直连 / 可转发".to_owned()
+                        } else {
+                            "群成员".to_owned()
+                        },
+                        1,
+                    );
+                    prev_chain_node = m_id;
+                }
+            }
+        }
+
+        Ok(TopologyGraphDto {
+            account_id: acc.meta.account_id.clone(),
+            home_node_host: home_host,
+            topology_mode: policy_label.to_owned(),
+            power_policy: power_label.to_owned(),
+            max_hops,
+            forwarded_bytes: self.forwarded_bytes,
+            nodes,
+            edges,
+        })
     }
 
     fn account_dir(&self, account_id: &str) -> PathBuf {
@@ -4549,7 +5430,9 @@ fn bootstrap_account_on_node(
     opaque_record: &OpaqueRegistrationRecord,
     recovery_backup: &EncryptedVaultBackup,
     keypool: &ComponentKeyPool,
-) -> Result<(), BridgeError> {
+) -> Result<Option<u8>, BridgeError> {
+    let (pow_solution, pow_bits) =
+        request_and_solve_pow(node_host, WirePowAction::Register, account_id)?;
     let now_u64 = u64::try_from(now_ms()).unwrap_or(0);
     let opaque_bytes = serde_json::to_vec(opaque_record)
         .map_err(|e| BridgeError::Internal(format!("encode opaque record failed: {e}")))?;
@@ -4602,9 +5485,24 @@ fn bootstrap_account_on_node(
         }),
         initial_session_token_hash: None,
         session_expires_at: None,
+        pow_solution,
     };
 
-    NodeRpcClient::call(node_host, &bootstrap_req)?;
+    if let Err(err) = NodeRpcClient::call(node_host, &bootstrap_req) {
+        let msg = err.to_string();
+        if msg.contains("already registered on this node") || msg.contains("conflict:") {
+            let local_user = account_id.split_once('@').map(|(u, _)| u).unwrap_or(account_id);
+            return Err(BridgeError::InvalidArg(format!(
+                "用户名 '{local_user}' 已在节点 '{node_host}' 被注册（同一节点禁止重复用户名，且严格区分大小写）"
+            )));
+        }
+        if msg.contains("proof-of-work") {
+            return Err(BridgeError::InvalidArg(format!(
+                "节点 '{node_host}' 注册工作量证明校验未通过: {msg}"
+            )));
+        }
+        return Err(err);
+    }
     NodeRpcClient::call(
         node_host,
         &WireNodeRpcRequest::MailboxAuthorize {
@@ -4612,7 +5510,38 @@ fn bootstrap_account_on_node(
             capability_token: delivery_capability_token(account_id, root_pubkey),
         },
     )?;
-    Ok(())
+    Ok(pow_bits)
+}
+
+fn verify_login_pow_on_node(node_host: &str, account_id: &str) -> Result<Option<u8>, BridgeError> {
+    let (pow_solution, _) = request_and_solve_pow(node_host, WirePowAction::Login, account_id)?;
+    let resp = NodeRpcClient::call(
+        node_host,
+        &WireNodeRpcRequest::VerifyLoginPow {
+            uid: account_id.to_owned(),
+            pow_solution,
+        },
+    )
+    .map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("not registered on this node") {
+            BridgeError::InvalidArg(format!(
+                "节点 '{node_host}' 未找到严格匹配的账号 '{account_id}'（严格区分大小写）"
+            ))
+        } else if msg.contains("proof-of-work") {
+            BridgeError::InvalidArg(format!(
+                "节点 '{node_host}' 登录工作量证明校验未通过: {msg}"
+            ))
+        } else {
+            err
+        }
+    })?;
+    match resp {
+        WireNodeRpcResponse::LoginAuthorized { pow_bits, .. } => Ok(pow_bits),
+        other => Err(BridgeError::Io(format!(
+            "节点 '{node_host}' 返回意外的登录认证响应: {other:?}"
+        ))),
+    }
 }
 
 fn build_msg_sig_transcript(
@@ -4653,17 +5582,15 @@ fn deduplicate_conversations(acc: &mut UnlockedAccount) -> Result<(), BridgeErro
         let dedup_key = if conv.id.starts_with("saved-") {
             "saved".to_owned()
         } else if !conv.peer_id.is_empty() {
-            format!(
-                "{}:{}",
-                if conv.is_group { "grp" } else { "dm" },
-                conv.peer_id.trim().to_ascii_lowercase()
-            )
+            if conv.is_group {
+                format!("grp:{}", conv.peer_id.trim().to_ascii_lowercase())
+            } else {
+                format!("dm:{}", conv.peer_id.trim())
+            }
+        } else if conv.is_group {
+            format!("grp-title:{}", conv.title.trim().to_ascii_lowercase())
         } else {
-            format!(
-                "{}-title:{}",
-                if conv.is_group { "grp" } else { "dm" },
-                conv.title.trim().to_ascii_lowercase()
-            )
+            format!("dm-title:{}", conv.title.trim())
         };
 
         if let Some(&keeper_idx) = key_to_idx.get(&dedup_key) {
@@ -4771,10 +5698,12 @@ fn stored_msg_to_dto(
         reply_to_msg_id: rich.and_then(|r| r.reply_to_msg_id.clone()),
         reply_to_preview: rich.and_then(|r| r.reply_to_preview.clone()),
         edited_at_ms: rich.and_then(|r| r.edited_at_ms),
+        delivered_at_ms: rich.and_then(|r| r.delivered_at_ms),
         read_at_ms: rich.and_then(|r| r.read_at_ms),
         wasm_card_json: rich.and_then(|r| r.wasm_card_json.clone()),
         wasm_mod_id: rich.and_then(|r| r.wasm_mod_id.clone()),
         forwarded_from: rich.and_then(|r| r.forwarded_from.clone()),
+        relay_path: rich.map(|r| r.relay_path.clone()).unwrap_or_default(),
     }
 }
 
@@ -4782,9 +5711,11 @@ fn has_rich_meta(meta: &StoredMessageMeta) -> bool {
     meta.attachment_ref.is_some()
         || meta.reply_to_msg_id.is_some()
         || meta.edited_at_ms.is_some()
+        || meta.delivered_at_ms.is_some()
         || meta.read_at_ms.is_some()
         || meta.wasm_card_json.is_some()
         || meta.forwarded_from.is_some()
+        || !meta.relay_path.is_empty()
 }
 
 fn is_ext_empty(ext: &WireExtPayload) -> bool {
@@ -4795,6 +5726,8 @@ fn is_ext_empty(ext: &WireExtPayload) -> bool {
         && ext.call_id.is_none()
         && ext.wasm_card_json.is_none()
         && ext.forwarded_from.is_none()
+        && ext.origin_sender_uid.is_none()
+        && ext.relay_path.is_empty()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4867,11 +5800,12 @@ fn deliver_sealed_to_peer(
         }
     }
 
+    let canonical_peer_id = peer_account.uid.as_str();
     let (kem_ciphertexts, shared_secret) = multi_kem_encaps(policy, &recipient_kem_pks)?;
     let mut aad_nonce = [0u8; 16];
     csprng_fill(&mut aad_nonce)?;
     let aad = format!(
-        "ECHO-v2.1-SEALED|{peer_id}|{}",
+        "ECHO-v2.1-SEALED|{canonical_peer_id}|{}",
         blake3::hash(&aad_nonce).to_hex()
     );
     let msg_key = kdf_chain_derive_32(
@@ -4881,8 +5815,13 @@ fn deliver_sealed_to_peer(
         aad.as_bytes(),
     )?;
 
-    let transcript =
-        build_msg_sig_transcript(msg_id, &acc.meta.account_id, peer_id, sent_at_ms, text);
+    let transcript = build_msg_sig_transcript(
+        msg_id,
+        &acc.meta.account_id,
+        canonical_peer_id,
+        sent_at_ms,
+        text,
+    );
     let multi_sig =
         acc.keypool
             .sign_transcript(policy, b"ECHO-v2.1-MSG-SIG", transcript.as_bytes())?;
@@ -4909,7 +5848,7 @@ fn deliver_sealed_to_peer(
         msg_id: msg_id.to_owned(),
         sender_uid: acc.meta.account_id.clone(),
         sender_name: acc.meta.display_name.clone(),
-        recipient_uid: peer_id.to_owned(),
+        recipient_uid: canonical_peer_id.to_owned(),
         is_group,
         sent_at_ms,
         body: text.to_owned(),
@@ -4941,8 +5880,8 @@ fn deliver_sealed_to_peer(
     let deliver_resp = NodeRpcClient::call(
         peer_host,
         &WireNodeRpcRequest::MailboxDeliver {
-            queue_id: mailbox_queue_id(peer_id),
-            capability_token: delivery_capability_token(peer_id, &peer_account.root_pubkey),
+            queue_id: mailbox_queue_id(canonical_peer_id),
+            capability_token: delivery_capability_token(canonical_peer_id, &peer_account.root_pubkey),
             outer_ciphertext,
         },
     )?;
@@ -5001,17 +5940,17 @@ fn resolve_or_create_incoming_conv(
                 group_epoch: ext.group_epoch,
                 group_members: members,
                 group_announcement: ext.group_announcement.clone().unwrap_or_default(),
+                group_relay_enabled: true,
                 crypto_policy: env_policy.clone(),
             });
             return new_id;
         }
     }
 
-    let sender_lower = sender_uid.to_ascii_lowercase();
     if let Some(existing) = acc.meta.conversations.iter_mut().find(|c| {
         !c.is_group
-            && (c.peer_id.to_ascii_lowercase() == sender_lower
-                || (c.peer_id.is_empty() && c.title.to_ascii_lowercase() == sender_lower))
+            && (c.peer_id == sender_uid
+                || (c.peer_id.is_empty() && c.title == sender_uid))
     }) {
         if existing.peer_id.is_empty() {
             existing.peer_id = sender_uid.to_owned();
@@ -5037,31 +5976,133 @@ fn resolve_or_create_incoming_conv(
         group_epoch: 0,
         group_members: Vec::new(),
         group_announcement: String::new(),
+        group_relay_enabled: true,
         crypto_policy: env_policy.clone(),
     });
     new_id
 }
 
 fn default_wasm_mods() -> Vec<InstalledWasmMod> {
-    vec![InstalledWasmMod {
-        manifest: ModManifest {
-            id: "org.echo.mod.poll".to_owned(),
-            name: "ECHO Encrypted Poll".to_owned(),
-            version: "2.1.0".to_owned(),
-            abi_version: echo_ffi_abi::ECHO_ABI_VERSION,
-            limits: ModLimits {
-                max_memory_mib: 4,
-                fuel_per_invocation: 100_000,
+    vec![
+        InstalledWasmMod {
+            manifest: ModManifest {
+                id: "org.echo.mod.poll".to_owned(),
+                name: "加密投票 (Poll)".to_owned(),
+                version: "2.1.0".to_owned(),
+                abi_version: echo_ffi_abi::ECHO_ABI_VERSION,
+                limits: ModLimits {
+                    max_memory_mib: 4,
+                    fuel_per_invocation: 100_000,
+                },
+                permissions: ModPermissions {
+                    slash_commands: vec!["/poll".to_owned()],
+                    custom_card_types: vec!["org.echo.card.poll.v1".to_owned()],
+                    composer_transform: false,
+                },
             },
-            permissions: ModPermissions {
-                slash_commands: vec!["/poll".to_owned()],
-                custom_card_types: vec!["org.echo.card.poll.v1".to_owned()],
-                composer_transform: false,
-            },
+            enabled: true,
+            built_in: true,
         },
-        enabled: true,
-        built_in: true,
-    }]
+        InstalledWasmMod {
+            manifest: ModManifest {
+                id: "org.echo.mod.todo".to_owned(),
+                name: "协作任务清单 (Todo)".to_owned(),
+                version: "2.1.0".to_owned(),
+                abi_version: echo_ffi_abi::ECHO_ABI_VERSION,
+                limits: ModLimits {
+                    max_memory_mib: 4,
+                    fuel_per_invocation: 100_000,
+                },
+                permissions: ModPermissions {
+                    slash_commands: vec!["/todo".to_owned()],
+                    custom_card_types: vec!["org.echo.card.todo.v1".to_owned()],
+                    composer_transform: false,
+                },
+            },
+            enabled: true,
+            built_in: true,
+        },
+        InstalledWasmMod {
+            manifest: ModManifest {
+                id: "org.echo.mod.meeting".to_owned(),
+                name: "加密日程邀约 (Meeting)".to_owned(),
+                version: "2.1.0".to_owned(),
+                abi_version: echo_ffi_abi::ECHO_ABI_VERSION,
+                limits: ModLimits {
+                    max_memory_mib: 4,
+                    fuel_per_invocation: 100_000,
+                },
+                permissions: ModPermissions {
+                    slash_commands: vec!["/meet".to_owned()],
+                    custom_card_types: vec!["org.echo.card.meeting.v1".to_owned()],
+                    composer_transform: false,
+                },
+            },
+            enabled: true,
+            built_in: true,
+        },
+        InstalledWasmMod {
+            manifest: ModManifest {
+                id: "org.echo.mod.calc".to_owned(),
+                name: "离线安全计算器 (Calc)".to_owned(),
+                version: "2.1.0".to_owned(),
+                abi_version: echo_ffi_abi::ECHO_ABI_VERSION,
+                limits: ModLimits {
+                    max_memory_mib: 2,
+                    fuel_per_invocation: 50_000,
+                },
+                permissions: ModPermissions {
+                    slash_commands: vec!["/calc".to_owned()],
+                    custom_card_types: vec!["org.echo.card.calc.v1".to_owned()],
+                    composer_transform: false,
+                },
+            },
+            enabled: true,
+            built_in: true,
+        },
+        InstalledWasmMod {
+            manifest: ModManifest {
+                id: "org.echo.mod.dice".to_owned(),
+                name: "公平抽签与掷骰 (Roll)".to_owned(),
+                version: "2.1.0".to_owned(),
+                abi_version: echo_ffi_abi::ECHO_ABI_VERSION,
+                limits: ModLimits {
+                    max_memory_mib: 2,
+                    fuel_per_invocation: 50_000,
+                },
+                permissions: ModPermissions {
+                    slash_commands: vec!["/roll".to_owned()],
+                    custom_card_types: vec!["org.echo.card.dice.v1".to_owned()],
+                    composer_transform: false,
+                },
+            },
+            enabled: true,
+            built_in: true,
+        },
+    ]
+}
+
+fn load_and_merge_wasm_mods(
+    acc_dir: &Path,
+    vault_key: &SecretBytes32,
+) -> Vec<InstalledWasmMod> {
+    let mut mods = load_encrypted_json::<Vec<InstalledWasmMod>>(
+        &acc_dir.join("mods.enc"),
+        vault_key,
+        b"ECHO-MODS",
+    )
+    .unwrap_or_else(default_wasm_mods);
+    let mut added = false;
+    for builtin in default_wasm_mods() {
+        if !mods.iter().any(|m| m.manifest.id == builtin.manifest.id) {
+            mods.push(builtin);
+            added = true;
+        }
+    }
+    if added {
+        let _ = save_encrypted_json(&acc_dir.join("mods.enc"), vault_key, b"ECHO-MODS", &mods);
+    }
+    mods
 }
 
 fn wasm_mod_to_dto(m: &InstalledWasmMod) -> WasmModDto {

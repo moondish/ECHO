@@ -23,4 +23,8 @@ ephemeral_url = "redis://127.0.0.1:6380/0"
 [auth]
 email_verification = false
 email_dedup = "off"          # "off" | "keyed_hmac"
-registration_pow = "auto"    # Automatically enables Client Puzzle under registration flood
+registration_pow = "auto"    # "off" | "auto" | "always" (single-use BLAKE3 PoW on registration)
+login_pow = "auto"           # "off" | "auto" | "always" (single-use BLAKE3 PoW on login)
+pow_difficulty_bits = 18     # Default 0..=32 leading zero bits (operator-controlled)
+registration_pow_bits = 18   # Optional registration-specific difficulty override (0..=32)
+login_pow_bits = 16          # Optional login-specific difficulty override (0..=32)

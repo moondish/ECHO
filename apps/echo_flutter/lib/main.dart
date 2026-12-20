@@ -110,8 +110,19 @@ class _EchoAppState extends ConsumerState<EchoApp> with WidgetsBindingObserver {
         ),
         builder: (context, child) {
           final mq = MediaQuery.of(context);
-          return MediaQuery(
-            data: mq.copyWith(textScaler: TextScaler.linear(prefs.fontScale)),
+          final uiScale = prefs.uiScale.clamp(0.75, 1.35);
+          final scaledMq = (uiScale - 1.0).abs() < 0.001
+              ? mq.copyWith(textScaler: TextScaler.linear(prefs.fontScale))
+              : mq.copyWith(
+                  size: mq.size / uiScale,
+                  padding: mq.padding / uiScale,
+                  viewPadding: mq.viewPadding / uiScale,
+                  viewInsets: mq.viewInsets / uiScale,
+                  devicePixelRatio: mq.devicePixelRatio * uiScale,
+                  textScaler: TextScaler.linear(prefs.fontScale),
+                );
+          final inner = MediaQuery(
+            data: scaledMq,
             child: Material(
               type: MaterialType.transparency,
               child: DefaultTextStyle(
@@ -123,6 +134,18 @@ class _EchoAppState extends ConsumerState<EchoApp> with WidgetsBindingObserver {
                 ),
                 child: child ?? const SizedBox.shrink(),
               ),
+            ),
+          );
+          if ((uiScale - 1.0).abs() < 0.001 || mq.size.isEmpty) {
+            return inner;
+          }
+          return FittedBox(
+            fit: BoxFit.fill,
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: mq.size.width / uiScale,
+              height: mq.size.height / uiScale,
+              child: inner,
             ),
           );
         },

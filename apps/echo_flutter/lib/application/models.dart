@@ -579,10 +579,12 @@ class MessageView {
     this.replyToMsgId,
     this.replyToPreview,
     this.editedAtMs,
+    this.deliveredAtMs,
     this.readAtMs,
     this.wasmCardJson,
     this.wasmModId,
     this.forwardedFrom,
+    this.relayPath = const [],
   });
 
   final String msgId;
@@ -602,17 +604,19 @@ class MessageView {
   final String? replyToMsgId;
   final String? replyToPreview;
   final int? editedAtMs;
+  final int? deliveredAtMs;
   final int? readAtMs;
   final String? wasmCardJson;
   final String? wasmModId;
   final String? forwardedFrom;
+  final List<String> relayPath;
 
   bool get isImageAttachment =>
       attachmentRef != null &&
       (attachmentMime ?? '').toLowerCase().startsWith('image/');
 }
 
-/// PQ-MLS group roster, epoch, and announcement snapshot.
+/// PQ-MLS group roster, epoch, announcement, and multi-hop relay setting snapshot.
 @immutable
 class GroupInfoView {
   const GroupInfoView({
@@ -621,6 +625,7 @@ class GroupInfoView {
     required this.epoch,
     required this.members,
     required this.announcement,
+    this.relayEnabled = true,
   });
 
   final String conversationId;
@@ -628,6 +633,69 @@ class GroupInfoView {
   final int epoch;
   final List<String> members;
   final String announcement;
+  final bool relayEnabled;
+}
+
+/// Single vertex in the live vector topology graph.
+@immutable
+class TopologyNodeView {
+  const TopologyNodeView({
+    required this.id,
+    required this.label,
+    required this.subtitle,
+    required this.kind,
+    required this.online,
+    this.rttMs,
+  });
+
+  final String id;
+  final String label;
+  final String subtitle;
+  final String kind; // self | home_node | remote_node | peer | group
+  final bool online;
+  final int? rttMs;
+}
+
+/// Directed edge in the live vector topology graph.
+@immutable
+class TopologyEdgeView {
+  const TopologyEdgeView({
+    required this.from,
+    required this.to,
+    required this.kind,
+    required this.label,
+    required this.hopIndex,
+  });
+
+  final String from;
+  final String to;
+  final String kind; // home_relay | federation | direct | group_hop | group_member
+  final String label;
+  final int hopIndex;
+}
+
+/// Live vector topology graph showing exact connection paths to every contact and group.
+@immutable
+class TopologyGraphView {
+  const TopologyGraphView({
+    required this.accountId,
+    required this.homeNodeHost,
+    required this.topologyMode,
+    required this.powerPolicy,
+    required this.maxHops,
+    required this.forwardedBytes,
+    required this.nodes,
+    required this.edges,
+  });
+
+  final String accountId;
+  final String homeNodeHost;
+  final String topologyMode;
+  final String powerPolicy;
+  final int maxHops;
+  final int forwardedBytes;
+  final List<TopologyNodeView> nodes;
+  final List<TopologyEdgeView> edges;
 }
 
 /// Active or ringing SFrame E2EE call session (`echo-av`).

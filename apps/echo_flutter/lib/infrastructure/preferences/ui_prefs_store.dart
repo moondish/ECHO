@@ -31,6 +31,7 @@ enum ChatWallpaperKind {
 @immutable
 class UiPreferences {
   const UiPreferences({
+    this.uiScale = 1.0,
     this.fontScale = 0.88,
     this.appearanceMode = AppAppearanceMode.dark,
     this.seedColorHex = '#4EA4F6',
@@ -52,6 +53,7 @@ class UiPreferences {
   });
 
   factory UiPreferences.fromJson(Map<String, dynamic> json) {
+    final uiScale = ((json['uiScale'] as num?)?.toDouble() ?? 1.0).clamp(0.75, 1.35);
     final scale = ((json['fontScale'] as num?)?.toDouble() ?? 0.88).clamp(0.75, 1.35);
 
     final modeStr = json['appearanceMode'] as String? ?? 'dark';
@@ -94,6 +96,7 @@ class UiPreferences {
         .toList();
 
     return UiPreferences(
+      uiScale: uiScale,
       fontScale: scale,
       appearanceMode: mode,
       seedColorHex: seed,
@@ -114,6 +117,9 @@ class UiPreferences {
       lastAccountHint: json['lastAccountHint'] as String?,
     );
   }
+
+  /// Whole-UI proportional scale factor (`0.75..=1.35`, scales icons, layout, spacing & text uniformly).
+  final double uiScale;
 
   /// Text scale factor (`0.75..=1.35`).
   final double fontScale;
@@ -170,6 +176,7 @@ class UiPreferences {
   final String? lastAccountHint;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
+        'uiScale': uiScale,
         'fontScale': fontScale,
         'appearanceMode': appearanceMode.name,
         'seedColorHex': seedColorHex,
@@ -191,6 +198,7 @@ class UiPreferences {
       };
 
   UiPreferences copyWith({
+    double? uiScale,
     double? fontScale,
     AppAppearanceMode? appearanceMode,
     String? seedColorHex,
@@ -213,6 +221,7 @@ class UiPreferences {
     String? lastAccountHint,
   }) {
     return UiPreferences(
+      uiScale: uiScale ?? this.uiScale,
       fontScale: fontScale ?? this.fontScale,
       appearanceMode: appearanceMode ?? this.appearanceMode,
       seedColorHex: seedColorHex ?? this.seedColorHex,

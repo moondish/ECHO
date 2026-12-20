@@ -105,7 +105,7 @@ flowchart LR
 ```
 
 - **直连生产核心与非阻塞 Worker Isolate**：客户端默认且唯一通过独立后台 Dart Worker `Isolate` + `dart:ffi` 加载 `libecho_bridge`（零 Mock/演示账号），所有 OPAQUE 认证、SQLCipher 读写、PQC 加解密、加密附件分片（`EchoFrameV2` `FileChunk`）与 `echo-server` 实时同步均不在 UI 主线程阻塞；Linux Wayland 桌面在检测到 XWayland `DISPLAY` 时由 `linux/runner/main.cc` 自动启用 `GDK_BACKEND=x11`（可由 `ECHO_FORCE_WAYLAND=1` 覆写）规避 Flutter 3.50 GTK/EGL 死锁。
-- **UI 偏好持久化**：字体缩放、明暗模式、Monet 种子色、自定义 `.echotheme.json`、语言偏好（`localeCode`）、本地程序化聊天壁纸（`chatWallpaper`）、桌面会话栏宽度（`sidebarWidth`）与 HyperOS 4 液体玻璃参数（开关 / 预设 / 模糊半径 / 不透明度 / 描边 / 圆角）持久化到 `~/.config/echo/ui_prefs.json`（严格不包含密钥、令牌或聊天明文）。
+- **UI 偏好持久化**：全局界面等比例缩放（`uiScale`）、独立字体缩放（`fontScale`）、明暗模式、Monet 种子色、自定义 `.echotheme.json`、语言偏好（`localeCode`）、本地程序化聊天壁纸（`chatWallpaper`）、桌面会话栏宽度（`sidebarWidth`）、自动锁屏与 HyperOS 4 液体玻璃参数持久化到 `~/.config/echo/ui_prefs.json`（严格不包含密钥、令牌或聊天明文）。
 - **运行时热加载多语言（`.echolang.json`）**：放弃需重新编译的静态 ARB，内置 `zh-CN` / `en-US` 字典（单元单测保证 100% Key 对齐）并通过 `Directory.watch()` 实时监听 `~/.config/echo/langs/*.echolang.json`（Windows `%APPDATA%\echo\langs\`）；支持外部语言包新增语种或局部覆盖内置文案、自动回退链（`当前包 -> fallback -> zh-CN -> key`），并可在设置页导出模板或粘贴 JSON 即刻生效。
 
 ### 3.2 服务端存储开发
@@ -189,6 +189,8 @@ nm -D target/release/libecho_storage.so | grep sqlite3_ || echo "OK: ZERO sqlite
 # ---------- Linux 一键生产构建 ----------
 ./scripts/build_linux.sh                             # 客户端 (6 个 Rust 动态库 + Flutter Release)
 ./scripts/build_server.sh                            # 服务端 (默认 SQLite，可选 --mariadb-redis / --all-stores)
+# 服主可通过 echo-server.toml [auth] 或 CLI 独立控制注册/登录 PoW 开关与强度 (0..=32 bit)：
+# ./target/release/echo-server --bind 127.0.0.1:7443 --db ./echo-server.db --registration-pow auto --registration-pow-bits 18 --login-pow auto --login-pow-bits 16
 
 # ---------- Flutter 客户端检查与测试 ----------
 cd apps/echo_flutter

@@ -12,6 +12,7 @@ use echo_crypto::opaque::{
     opaque_server_verify, OpaqueRegistrationRecord,
 };
 use echo_proto::{CompressionAlgo, EchoFrameV2, StreamType, FRAME_HEADER_LEN};
+use echo_server::pow::{solve_pow_challenge, PowAction, PowSolution};
 use echo_server::server::{
     bind_node_server_with_state, dispatch_rpc, NodeRpcRequest, NodeRpcResponse, NodeServerState,
 };
@@ -24,7 +25,7 @@ use echo_server::store::redis_hot::{
 use echo_server::store::sqlite::{GroupCommitBatch, GroupCommitOp, SqliteStore};
 use echo_server::store::{
     hash_session_token, validate_zero_sensitive_columns, AccountBootstrapRequest, AccountRecord,
-    AccountStatus, DeviceRecord, DeviceRevocationRecord, EmailDedupMode, HotStore,
+    AccountStatus, AuthStoreConfig, DeviceRecord, DeviceRevocationRecord, EmailDedupMode, HotStore,
     MariaDbStoreConfig, OpaqueRecordRow, PreKeyRecord, RedisStoreConfig, RootKeyBackupRow,
     ServerStore, SessionTokenRecord, StoreBackend, StoreConfig,
 };
@@ -411,11 +412,25 @@ async fn immediate_device_revocation_deletes_tokens_prekeys_and_broadcasts() -> 
     let boot = make_bootstrap("dave@node.echo", b"pass-dave", "dev-dave-1", ts)?;
     let token_hash = hash_session_token(b"dave-raw-token");
 
+    let pow_sol = match dispatch_rpc(
+        NodeRpcRequest::RequestPowChallenge {
+            action: PowAction::Register,
+            uid: "dave@node.echo".to_owned(),
+        },
+        &state,
+    )
+    .await
+    {
+        NodeRpcResponse::PowChallengeIssued(ch) => solve_pow_challenge("dave@node.echo", &ch),
+        other => return Err(format!("unexpected pow response: {other:?}").into()),
+    };
+
     let resp = dispatch_rpc(
         NodeRpcRequest::AccountBootstrap {
             req: Box::new(boot),
             initial_session_token_hash: Some(token_hash),
             session_expires_at: Some(ts + 600_000),
+            pow_solution: pow_sol,
         },
         &state,
     )
@@ -652,11 +667,25 @@ async fn multi_instance_mariadb_redis_pubsub_and_redis_down_fallback() -> TestRe
     let tok_hash = hash_session_token(b"multi-node-session");
     let boot = make_bootstrap("erin@cluster.echo", b"erin-pass", "dev-erin-1", ts)?;
 
+    let pow_sol = match dispatch_rpc(
+        NodeRpcRequest::RequestPowChallenge {
+            action: PowAction::Register,
+            uid: "erin@cluster.echo".to_owned(),
+        },
+        &node_a,
+    )
+    .await
+    {
+        NodeRpcResponse::PowChallengeIssued(ch) => solve_pow_challenge("erin@cluster.echo", &ch),
+        other => return Err(format!("unexpected pow response: {other:?}").into()),
+    };
+
     let boot_resp = dispatch_rpc(
         NodeRpcRequest::AccountBootstrap {
             req: Box::new(boot),
             initial_session_token_hash: Some(tok_hash),
             session_expires_at: Some(ts + 600_000),
+            pow_solution: pow_sol,
         },
         &node_a,
     )
@@ -848,6 +877,19 @@ async fn live_tcp_v2_1_rpc_account_prekey_session_revocation() -> TestResult {
     let tok = hash_session_token(b"tcp-live-token");
     let boot = make_bootstrap("grace@tcp.echo", b"grace-pass", "dev-grace-1", ts)?;
 
+    let pow_sol = match call_rpc(
+        &mut stream,
+        &NodeRpcRequest::RequestPowChallenge {
+            action: PowAction::Register,
+            uid: "grace@tcp.echo".to_owned(),
+        },
+    )
+    .await?
+    {
+        NodeRpcResponse::PowChallengeIssued(ch) => solve_pow_challenge("grace@tcp.echo", &ch),
+        other => return Err(format!("unexpected pow response: {other:?}").into()),
+    };
+
     assert_eq!(
         call_rpc(
             &mut stream,
@@ -855,6 +897,7 @@ async fn live_tcp_v2_1_rpc_account_prekey_session_revocation() -> TestResult {
                 req: Box::new(boot),
                 initial_session_token_hash: Some(tok),
                 session_expires_at: Some(ts + 500_000),
+                pow_solution: pow_sol,
             }
         )
         .await?,
@@ -941,5 +984,321 @@ async fn live_tcp_v2_1_rpc_account_prekey_session_revocation() -> TestResult {
     );
 
     handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_case_sensitive_same_node_uniqueness_and_operator_pow_policy() -> TestResult {
+    // 1. Verify TOML parsing for operator-configurable [auth] PoW settings
+    let cfg = StoreConfig::from_toml_str(
+        r#"
+[store]
+backend = "sqlite"
+[auth]
+registration_pow = "always"
+login_pow = "off"
+pow_difficulty_bits = 12
+"#,
+    )?;
+    assert_eq!(cfg.auth.registration_pow, "always");
+    assert_eq!(cfg.auth.login_pow, "off");
+    assert_eq!(cfg.auth.pow_difficulty_bits, 12);
+
+    // 2. Test strict case-sensitive uniqueness on BOTH SQLite and MariaDB stores
+    let sqlite = SqliteStore::open_in_memory()?;
+    let mdb = MariaDbStore::connect(MariaDbConfig::new(MariaDbStoreConfig::default())?)?;
+    let stores: [&dyn ServerStore; 2] = [&sqlite, &mdb];
+    let ts = 1_700_000_800_000u64;
+    for store in stores {
+        store.register_account_bootstrap(make_bootstrap(
+            "Alice@127.0.0.1:7443",
+            b"pass-Alice",
+            "dev-Alice-1",
+            ts,
+        )?)?;
+        // Same username with different host/port spellings on the SAME node MUST fail (Conflict)
+        assert!(store
+            .register_account_bootstrap(make_bootstrap(
+                "Alice@127.0.0.1",
+                b"pass-dup1",
+                "dev-Alice-dup1",
+                ts + 1,
+            )?)
+            .is_err());
+        assert!(store
+            .register_account_bootstrap(make_bootstrap(
+                "Alice@localhost:7443",
+                b"pass-dup2",
+                "dev-Alice-dup2",
+                ts + 2,
+            )?)
+            .is_err());
+        // Different case ('alice' vs 'Alice') MUST succeed under strict case-sensitivity
+        store.register_account_bootstrap(make_bootstrap(
+            "alice@127.0.0.1:7443",
+            b"pass-alice",
+            "dev-alice-1",
+            ts + 3,
+        )?)?;
+        // Alias of 'alice' on the same node MUST also fail
+        assert!(store
+            .register_account_bootstrap(make_bootstrap(
+                "alice@localhost:7443",
+                b"pass-dup3",
+                "dev-alice-dup",
+                ts + 4,
+            )?)
+            .is_err());
+    }
+
+    // 3. Test Registration & Login PoW enforcement with independent per-action operator difficulty
+    let auth_on = AuthStoreConfig {
+        email_verification: false,
+        email_dedup: EmailDedupMode::Off,
+        registration_pow: "always".to_owned(),
+        login_pow: "always".to_owned(),
+        pow_difficulty_bits: 12,
+        registration_pow_bits: Some(10),
+        login_pow_bits: Some(8),
+    };
+    let state_on = NodeServerState::with_stores_and_auth(
+        false,
+        Arc::new(SqliteStore::open_in_memory()?),
+        Arc::new(MemoryHotStore::new()),
+        auth_on,
+    );
+
+    // 3a. Missing registration PoW MUST be rejected
+    let boot_alice = make_bootstrap("Alice@127.0.0.1:7443", b"pass-A", "dev-A1", ts)?;
+    let no_pow_resp = dispatch_rpc(
+        NodeRpcRequest::AccountBootstrap {
+            req: Box::new(boot_alice.clone()),
+            initial_session_token_hash: None,
+            session_expires_at: None,
+            pow_solution: None,
+        },
+        &state_on,
+    )
+    .await;
+    assert!(matches!(no_pow_resp, NodeRpcResponse::Error { .. }));
+
+    // 3b. Valid registration PoW bound to "Alice@127.0.0.1:7443" succeeds
+    let reg_ch = match dispatch_rpc(
+        NodeRpcRequest::RequestPowChallenge {
+            action: PowAction::Register,
+            uid: "Alice@127.0.0.1:7443".to_owned(),
+        },
+        &state_on,
+    )
+    .await
+    {
+        NodeRpcResponse::PowChallengeIssued(ch) => {
+            assert!(ch.required);
+            assert_eq!(ch.difficulty_bits, 10);
+            ch
+        }
+        other => return Err(format!("unexpected reg challenge: {other:?}").into()),
+    };
+    let reg_sol = solve_pow_challenge("Alice@127.0.0.1:7443", &reg_ch);
+    assert!(reg_sol.is_some());
+
+    // Wrong-case UID using Alice's PoW solution MUST fail (strictly case-sensitive UID binding)
+    let wrong_uid_resp = dispatch_rpc(
+        NodeRpcRequest::AccountBootstrap {
+            req: Box::new(make_bootstrap(
+                "alice@127.0.0.1:7443",
+                b"pass-a",
+                "dev-a1",
+                ts,
+            )?),
+            initial_session_token_hash: None,
+            session_expires_at: None,
+            pow_solution: reg_sol.clone(),
+        },
+        &state_on,
+    )
+    .await;
+    assert!(matches!(wrong_uid_resp, NodeRpcResponse::Error { .. }));
+
+    // Because challenge was atomically consumed on failed attempt, replaying it MUST fail too!
+    let replay_resp = dispatch_rpc(
+        NodeRpcRequest::AccountBootstrap {
+            req: Box::new(boot_alice.clone()),
+            initial_session_token_hash: None,
+            session_expires_at: None,
+            pow_solution: reg_sol,
+        },
+        &state_on,
+    )
+    .await;
+    assert!(matches!(replay_resp, NodeRpcResponse::Error { .. }));
+
+    // Fresh challenge -> valid registration succeeds
+    let reg_ch2 = match dispatch_rpc(
+        NodeRpcRequest::RequestPowChallenge {
+            action: PowAction::Register,
+            uid: "Alice@127.0.0.1:7443".to_owned(),
+        },
+        &state_on,
+    )
+    .await
+    {
+        NodeRpcResponse::PowChallengeIssued(ch) => ch,
+        other => return Err(format!("unexpected reg challenge 2: {other:?}").into()),
+    };
+    let reg_sol2 = solve_pow_challenge("Alice@127.0.0.1:7443", &reg_ch2);
+    assert_eq!(
+        dispatch_rpc(
+            NodeRpcRequest::AccountBootstrap {
+                req: Box::new(boot_alice),
+                initial_session_token_hash: None,
+                session_expires_at: None,
+                pow_solution: reg_sol2,
+            },
+            &state_on,
+        )
+        .await,
+        NodeRpcResponse::AccountBootstrapped {
+            uid: "Alice@127.0.0.1:7443".to_owned()
+        }
+    );
+
+    // FetchAccount resolves host alias with exact case, rejects wrong case
+    assert!(matches!(
+        dispatch_rpc(
+            NodeRpcRequest::FetchAccount {
+                uid: "Alice@127.0.0.1".to_owned()
+            },
+            &state_on,
+        )
+        .await,
+        NodeRpcResponse::AccountInfo { account: Some(ref a), .. } if a.uid == "Alice@127.0.0.1:7443"
+    ));
+    assert!(matches!(
+        dispatch_rpc(
+            NodeRpcRequest::FetchAccount {
+                uid: "alice@127.0.0.1:7443".to_owned()
+            },
+            &state_on,
+        )
+        .await,
+        NodeRpcResponse::AccountInfo { account: None, .. }
+    ));
+
+    // 3c. Login PoW enforcement: missing fails, bogus fails, valid succeeds, wrong-case fails
+    assert!(matches!(
+        dispatch_rpc(
+            NodeRpcRequest::VerifyLoginPow {
+                uid: "Alice@127.0.0.1:7443".to_owned(),
+                pow_solution: None,
+            },
+            &state_on,
+        )
+        .await,
+        NodeRpcResponse::Error { .. }
+    ));
+    assert!(matches!(
+        dispatch_rpc(
+            NodeRpcRequest::VerifyLoginPow {
+                uid: "Alice@127.0.0.1:7443".to_owned(),
+                pow_solution: Some(PowSolution {
+                    challenge_id: [9u8; 16],
+                    nonce: 42,
+                }),
+            },
+            &state_on,
+        )
+        .await,
+        NodeRpcResponse::Error { .. }
+    ));
+
+    let login_ch = match dispatch_rpc(
+        NodeRpcRequest::RequestPowChallenge {
+            action: PowAction::Login,
+            uid: "Alice@127.0.0.1:7443".to_owned(),
+        },
+        &state_on,
+    )
+    .await
+    {
+        NodeRpcResponse::PowChallengeIssued(ch) => ch,
+        other => return Err(format!("unexpected login challenge: {other:?}").into()),
+    };
+    let login_sol = solve_pow_challenge("Alice@127.0.0.1:7443", &login_ch);
+    assert_eq!(
+        dispatch_rpc(
+            NodeRpcRequest::VerifyLoginPow {
+                uid: "Alice@127.0.0.1:7443".to_owned(),
+                pow_solution: login_sol,
+            },
+            &state_on,
+        )
+        .await,
+        NodeRpcResponse::LoginAuthorized {
+            uid: "Alice@127.0.0.1:7443".to_owned(),
+            pow_bits: Some(8),
+        }
+    );
+
+    // 4. Operator disabling PoW ("off" for both) lets registration & login proceed without PoW
+    let auth_off = AuthStoreConfig {
+        email_verification: false,
+        email_dedup: EmailDedupMode::Off,
+        registration_pow: "off".to_owned(),
+        login_pow: "off".to_owned(),
+        pow_difficulty_bits: 18,
+        registration_pow_bits: None,
+        login_pow_bits: None,
+    };
+    let state_off = NodeServerState::with_stores_and_auth(
+        false,
+        Arc::new(SqliteStore::open_in_memory()?),
+        Arc::new(MemoryHotStore::new()),
+        auth_off,
+    );
+    let ch_off = match dispatch_rpc(
+        NodeRpcRequest::RequestPowChallenge {
+            action: PowAction::Register,
+            uid: "Bob@node.echo".to_owned(),
+        },
+        &state_off,
+    )
+    .await
+    {
+        NodeRpcResponse::PowChallengeIssued(ch) => ch,
+        other => return Err(format!("unexpected off challenge: {other:?}").into()),
+    };
+    assert!(!ch_off.required);
+    assert_eq!(ch_off.difficulty_bits, 0);
+    assert_eq!(
+        dispatch_rpc(
+            NodeRpcRequest::AccountBootstrap {
+                req: Box::new(make_bootstrap("Bob@node.echo", b"pass-Bob", "dev-Bob", ts)?),
+                initial_session_token_hash: None,
+                session_expires_at: None,
+                pow_solution: None,
+            },
+            &state_off,
+        )
+        .await,
+        NodeRpcResponse::AccountBootstrapped {
+            uid: "Bob@node.echo".to_owned()
+        }
+    );
+    assert_eq!(
+        dispatch_rpc(
+            NodeRpcRequest::VerifyLoginPow {
+                uid: "Bob@node.echo".to_owned(),
+                pow_solution: None,
+            },
+            &state_off,
+        )
+        .await,
+        NodeRpcResponse::LoginAuthorized {
+            uid: "Bob@node.echo".to_owned(),
+            pow_bits: None,
+        }
+    );
+
     Ok(())
 }

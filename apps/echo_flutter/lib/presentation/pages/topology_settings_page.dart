@@ -5,8 +5,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../application/models.dart';
 import '../../application/providers.dart';
 import '../../infrastructure/platform/platform_services.dart';
+import '../widgets/topology_graph_canvas.dart';
+import '../widgets/window_controls_bar.dart';
 
-/// Adaptive Overlay Routing & Power Collaboration Settings Page (`WP-7B` / PLAN §7.3.4 & §7.4).
+/// Adaptive Overlay Routing, Live Vector Topology Canvas & Power Collaboration Page (`WP-7B` / PLAN §7.3.4 & §7.4).
 class TopologySettingsPage extends ConsumerWidget {
   const TopologySettingsPage({super.key});
 
@@ -17,6 +19,7 @@ class TopologySettingsPage extends ConsumerWidget {
     final topologyMode = ref.watch(topologyPolicyProvider);
     final powerTier = ref.watch(powerPolicyProvider);
     final routeAsync = ref.watch(routeStatusProvider);
+    final graphAsync = ref.watch(topologyGraphProvider);
     final api = ref.read(echoApiProvider);
 
     return MiuixScaffold(
@@ -26,10 +29,42 @@ class TopologySettingsPage extends ConsumerWidget {
           onPressed: () => Navigator.of(context).maybePop(),
           child: const Icon(Icons.arrow_back),
         ),
+        actions: [
+          Tooltip(
+            message: s.t('topology.refreshCanvas'),
+            child: MiuixIconButton(
+              onPressed: () {
+                ref.invalidate(topologyGraphProvider);
+                ref.invalidate(routeStatusProvider);
+              },
+              child: Icon(Icons.refresh, size: 18, color: tokens.textSecondary),
+            ),
+          ),
+          EchoWindowControlsRow(tokens: tokens),
+        ],
       ),
       content: (padding) => ListView(
         padding: padding + const EdgeInsets.all(16),
         children: [
+          MiuixSmallTitle(s.t('topology.sectionCanvas')),
+          MiuixCard(
+            cornerRadius: 16,
+            insideMargin: const EdgeInsets.all(14),
+            child: graphAsync.when(
+              data: (graph) {
+                if (graph == null) {
+                  return MiuixText(
+                    s.t('topology.canvasEmpty'),
+                    style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
+                  );
+                }
+                return TopologyGraphCanvas(graph: graph, tokens: tokens, strings: s);
+              },
+              loading: () => const MiuixLinearProgressIndicator(),
+              error: (e, _) => MiuixText(s.t('topology.loadError', {'error': '$e'})),
+            ),
+          ),
+          const SizedBox(height: 18),
           MiuixSmallTitle(s.t('topology.sectionLive')),
           routeAsync.when(
             data: (status) => MiuixCard(
@@ -125,6 +160,7 @@ class TopologySettingsPage extends ConsumerWidget {
                       if (!selected) return;
                       ref.read(topologyPolicyProvider.notifier).state = entry.$1;
                       await api.setTopologyPolicy(entry.$1);
+                      ref.invalidate(topologyGraphProvider);
                     },
                   ),
               ],
@@ -167,6 +203,7 @@ class TopologySettingsPage extends ConsumerWidget {
                       ref.read(powerPolicyProvider.notifier).state = entry.$1;
                       await api.setPowerPolicy(entry.$1);
                       await EchoPlatformServices.syncPowerForegroundService(entry.$1);
+                      ref.invalidate(topologyGraphProvider);
                     },
                   ),
               ],

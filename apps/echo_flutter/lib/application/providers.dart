@@ -29,6 +29,11 @@ class UiPrefsNotifier extends StateNotifier<UiPreferences> {
 
   final UiPrefsStore _store;
 
+  Future<void> setUiScale(double scale) async {
+    state = state.copyWith(uiScale: scale.clamp(0.75, 1.35));
+    await _store.save(state);
+  }
+
   Future<void> setFontScale(double scale) async {
     state = state.copyWith(fontScale: scale.clamp(0.75, 1.35));
     await _store.save(state);
@@ -332,4 +337,12 @@ final routeStatusProvider = StreamProvider<RouteStatusView>((ref) async* {
   final api = ref.watch(echoApiProvider);
   yield await api.getRouteStatus();
   yield* api.watchRouteStatus();
+});
+
+final topologyGraphProvider = FutureProvider<TopologyGraphView?>((ref) async {
+  final accountId = ref.watch(activeAccountIdProvider);
+  if (accountId == null || accountId.isEmpty) return null;
+  ref.watch(topologyPolicyProvider);
+  ref.watch(powerPolicyProvider);
+  return ref.watch(echoApiProvider).getTopologyGraph(accountId);
 });

@@ -14,7 +14,9 @@ use echo_server::store::memory_hot::MemoryHotStore;
 use echo_server::store::migrate::{migrate_store, migrate_store_incremental};
 use echo_server::store::redis_hot::{RedisClusterBus, RedisHotStore};
 use echo_server::store::sqlite::SqliteStore;
-use echo_server::store::{HotStore, ServerStore, StoreBackend, StoreConfig};
+use echo_server::store::{
+    validate_pow_mode_str, HotStore, ServerStore, StoreBackend, StoreConfig,
+};
 use tracing::{error, info};
 
 #[tokio::main]
@@ -40,6 +42,11 @@ async fn main() {
     let bind_str = flag_value(&args, "--bind").unwrap_or("127.0.0.1:7443");
     let config_path = flag_value(&args, "--config");
     let db_override = flag_value(&args, "--db");
+    let reg_pow_override = flag_value(&args, "--registration-pow");
+    let login_pow_override = flag_value(&args, "--login-pow");
+    let pow_bits_override = flag_value(&args, "--pow-bits");
+    let reg_pow_bits_override = flag_value(&args, "--registration-pow-bits");
+    let login_pow_bits_override = flag_value(&args, "--login-pow-bits");
 
     let addr: SocketAddr = match bind_str.parse() {
         Ok(a) => a,
@@ -49,7 +56,16 @@ async fn main() {
         }
     };
 
-    let state = match build_server_state(public_rendezvous, config_path, db_override) {
+    let state = match build_server_state(
+        public_rendezvous,
+        config_path,
+        db_override,
+        reg_pow_override,
+        login_pow_override,
+        pow_bits_override,
+        reg_pow_bits_override,
+        login_pow_bits_override,
+    ) {
         Ok(st) => st,
         Err(e) => {
             error!("failed to initialize echo-server storage: {e}");
@@ -73,10 +89,32 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|w| w[1].as_str())
 }
 
+fn parse_pow_bits_flag(flag: &str, bits_str: &str) -> Result<u8, ServerError> {
+    let bits: u8 = bits_str.parse().map_err(|_| {
+        ServerError::InvalidRequest(format!(
+            "invalid {flag} '{bits_str}': expected 0..={}",
+            echo_server::store::MAX_POW_DIFFICULTY_BITS
+        ))
+    })?;
+    if bits > echo_server::store::MAX_POW_DIFFICULTY_BITS {
+        return Err(ServerError::InvalidRequest(format!(
+            "{flag} ({bits}) must be within 0..={}",
+            echo_server::store::MAX_POW_DIFFICULTY_BITS
+        )));
+    }
+    Ok(bits)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_server_state(
     public_rendezvous: bool,
     config_path: Option<&str>,
     db_override: Option<&str>,
+    reg_pow_override: Option<&str>,
+    login_pow_override: Option<&str>,
+    pow_bits_override: Option<&str>,
+    reg_pow_bits_override: Option<&str>,
+    login_pow_bits_override: Option<&str>,
 ) -> Result<Arc<NodeServerState>, ServerError> {
     if public_rendezvous {
         return NodeServerState::new(true);
@@ -91,6 +129,24 @@ fn build_server_state(
         cfg.backend = StoreBackend::Sqlite;
         cfg.sqlite.path = db_path.to_owned();
     }
+    if let Some(mode) = reg_pow_override {
+        validate_pow_mode_str("--registration-pow", mode)?;
+        cfg.auth.registration_pow = mode.to_owned();
+    }
+    if let Some(mode) = login_pow_override {
+        validate_pow_mode_str("--login-pow", mode)?;
+        cfg.auth.login_pow = mode.to_owned();
+    }
+    if let Some(bits_str) = pow_bits_override {
+        cfg.auth.pow_difficulty_bits = parse_pow_bits_flag("--pow-bits", bits_str)?;
+    }
+    if let Some(bits_str) = reg_pow_bits_override {
+        cfg.auth.registration_pow_bits =
+            Some(parse_pow_bits_flag("--registration-pow-bits", bits_str)?);
+    }
+    if let Some(bits_str) = login_pow_bits_override {
+        cfg.auth.login_pow_bits = Some(parse_pow_bits_flag("--login-pow-bits", bits_str)?);
+    }
 
     match cfg.backend {
         StoreBackend::Sqlite => {
@@ -101,7 +157,9 @@ fn build_server_state(
             };
             let hot: Arc<dyn HotStore> = Arc::new(MemoryHotStore::new());
             hot.assert_ephemeral_non_persistent()?;
-            Ok(NodeServerState::with_stores(false, store, hot))
+            Ok(NodeServerState::with_stores_and_auth(
+                false, store, hot, cfg.auth,
+            ))
         }
         StoreBackend::MariadbRedis => {
             let mdb_cfg = MariaDbConfig::new(cfg.mariadb.clone())?;
@@ -109,7 +167,9 @@ fn build_server_state(
             let bus = Arc::new(RedisClusterBus::default());
             let hot: Arc<dyn HotStore> = Arc::new(RedisHotStore::connect(cfg.redis.clone(), bus)?);
             hot.assert_ephemeral_non_persistent()?;
-            Ok(NodeServerState::with_stores(false, store, hot))
+            Ok(NodeServerState::with_stores_and_auth(
+                false, store, hot, cfg.auth,
+            ))
         }
     }
 }

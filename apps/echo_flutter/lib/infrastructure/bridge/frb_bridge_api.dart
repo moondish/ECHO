@@ -381,10 +381,12 @@ class RealEchoBridgeApi implements EchoApi {
         replyToMsgId: m['reply_to_msg_id'] as String?,
         replyToPreview: m['reply_to_preview'] as String?,
         editedAtMs: (m['edited_at_ms'] as num?)?.toInt(),
+        deliveredAtMs: (m['delivered_at_ms'] as num?)?.toInt(),
         readAtMs: (m['read_at_ms'] as num?)?.toInt(),
         wasmCardJson: m['wasm_card_json'] as String?,
         wasmModId: m['wasm_mod_id'] as String?,
         forwardedFrom: m['forwarded_from'] as String?,
+        relayPath: (m['relay_path'] as List<dynamic>? ?? const []).cast<String>(),
       );
 
   GroupInfoView _parseGroupInfo(Map<String, dynamic> m) => GroupInfoView(
@@ -393,6 +395,41 @@ class RealEchoBridgeApi implements EchoApi {
         epoch: (m['epoch'] as num?)?.toInt() ?? 0,
         members: (m['members'] as List<dynamic>? ?? const []).cast<String>(),
         announcement: m['announcement'] as String? ?? '',
+        relayEnabled: m['relay_enabled'] as bool? ?? true,
+      );
+
+  TopologyGraphView _parseTopologyGraph(Map<String, dynamic> m) => TopologyGraphView(
+        accountId: m['account_id'] as String? ?? '',
+        homeNodeHost: m['home_node_host'] as String? ?? '',
+        topologyMode: m['topology_mode'] as String? ?? 'auto',
+        powerPolicy: m['power_policy'] as String? ?? 'smart',
+        maxHops: (m['max_hops'] as num?)?.toInt() ?? 4,
+        forwardedBytes: (m['forwarded_bytes'] as num?)?.toInt() ?? 0,
+        nodes: (m['nodes'] as List<dynamic>? ?? const [])
+            .cast<Map<String, dynamic>>()
+            .map(
+              (n) => TopologyNodeView(
+                id: n['id'] as String? ?? '',
+                label: n['label'] as String? ?? '',
+                subtitle: n['subtitle'] as String? ?? '',
+                kind: n['kind'] as String? ?? 'peer',
+                online: n['online'] as bool? ?? false,
+                rttMs: (n['rtt_ms'] as num?)?.toInt(),
+              ),
+            )
+            .toList(),
+        edges: (m['edges'] as List<dynamic>? ?? const [])
+            .cast<Map<String, dynamic>>()
+            .map(
+              (e) => TopologyEdgeView(
+                from: e['from'] as String? ?? '',
+                to: e['to'] as String? ?? '',
+                kind: e['kind'] as String? ?? 'home_relay',
+                label: e['label'] as String? ?? '',
+                hopIndex: (e['hop_index'] as num?)?.toInt() ?? 1,
+              ),
+            )
+            .toList(),
       );
 
   ActiveCallView _parseCall(Map<String, dynamic> m) => ActiveCallView(
@@ -1003,6 +1040,30 @@ class RealEchoBridgeApi implements EchoApi {
   }
 
   @override
+  Future<TopologyGraphView> getTopologyGraph(String accountId) async {
+    final data = await _invoke({
+      'op': 'get_topology_graph',
+      'account_id': accountId,
+    }) as Map<String, dynamic>;
+    return _parseTopologyGraph(data);
+  }
+
+  @override
+  Future<GroupInfoView> groupSetRelay(
+    String accountId,
+    String conversationId, {
+    required bool enabled,
+  }) async {
+    final data = await _invoke({
+      'op': 'group_set_relay',
+      'account_id': accountId,
+      'conversation_id': conversationId,
+      'enabled': enabled,
+    }) as Map<String, dynamic>;
+    return _parseGroupInfo(data);
+  }
+
+  @override
   Future<void> setTopologyPolicy(TopologyPolicyMode mode, {int maxHops = 4}) async {
     final data = await _invoke({
       'op': 'set_topology_policy',
@@ -1064,6 +1125,9 @@ class RealEchoBridgeApi implements EchoApi {
       'mod_id': modId,
       'action_id': actionId,
     });
+    if (data is Map<String, dynamic> && data['message'] is String) {
+      return data['message'] as String;
+    }
     return jsonEncode(data);
   }
 

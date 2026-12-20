@@ -53,7 +53,8 @@ class ChatStage extends StatelessWidget {
     required this.onSendOrCommitEdit,
     required this.onPickAndSendFile,
     required this.onPasteClipboardImage,
-    required this.onOpenWasmPoll,
+    required this.enabledMods,
+    required this.onInvokeWasmModCommand,
     required this.onComposerChanged,
     required this.onCancelReplyOrEdit,
     required this.onCopyMessage,
@@ -94,7 +95,8 @@ class ChatStage extends StatelessWidget {
   final VoidCallback onSendOrCommitEdit;
   final VoidCallback onPickAndSendFile;
   final VoidCallback onPasteClipboardImage;
-  final VoidCallback onOpenWasmPoll;
+  final List<WasmModView> enabledMods;
+  final void Function(WasmModView mod, String command) onInvokeWasmModCommand;
   final void Function(String text) onComposerChanged;
   final VoidCallback onCancelReplyOrEdit;
   final void Function(String text) onCopyMessage;
@@ -465,17 +467,50 @@ class ChatStage extends StatelessWidget {
                             ),
                           ),
                         ),
-                        Tooltip(
-                          message: strings.t('home.wasmSlashHint'),
-                          child: MiuixIconButton(
-                            onPressed: sending ? null : onOpenWasmPoll,
-                            child: Icon(
-                              Icons.poll_outlined,
-                              size: 18,
-                              color: tokens.textSecondary,
+                        if (enabledMods.isNotEmpty)
+                          Tooltip(
+                            message: strings.t('home.modMenuTooltip'),
+                            child: PopupMenuButton<(WasmModView, String)>(
+                              enabled: !sending,
+                              color: tokens.surfaceBgElevated,
+                              icon: Icon(
+                                Icons.extension_outlined,
+                                size: 18,
+                                color: tokens.textSecondary,
+                              ),
+                              onSelected: (entry) =>
+                                  onInvokeWasmModCommand(entry.$1, entry.$2),
+                              itemBuilder: (_) => [
+                                for (final mod in enabledMods)
+                                  for (final cmd in mod.slashCommands)
+                                    PopupMenuItem<(WasmModView, String)>(
+                                      value: (mod, cmd),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            cmd,
+                                            style: TextStyle(
+                                              fontFamily: 'monospace',
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w700,
+                                              color: tokens.accentPrimary,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            mod.name,
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              color: tokens.textPrimary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                              ],
                             ),
                           ),
-                        ),
                         const SizedBox(width: 4),
                         Expanded(
                           child: Focus(
@@ -491,7 +526,6 @@ class ChatStage extends StatelessWidget {
                             child: MiuixTextField(
                               controller: composerController,
                               focusNode: composerFocusNode,
-                              label: strings.t('home.composerHint'), useLabelAsPlaceholder: true,
                               minLines: 1,
                               maxLines: 5,
                               onChanged: onComposerChanged,
@@ -674,6 +708,15 @@ class ChatStage extends StatelessWidget {
                           ),
                           const SizedBox(width: 6),
                         ],
+                        if (msg.relayPath.length >= 3) ...[
+                          Text(
+                            strings.t('home.groupRelayHopTag', {
+                              'hops': msg.relayPath.length - 1,
+                            }),
+                            style: TextStyle(fontSize: 10, color: metaFg),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
                         Text(
                           _formatTime(msg.sentAtMs),
                           style: TextStyle(fontSize: 10, color: metaFg),
@@ -683,11 +726,17 @@ class ChatStage extends StatelessWidget {
                           Text(
                             msg.readAtMs != null
                                 ? strings.t('home.readTag')
-                                : strings.t('home.sentTag'),
+                                : msg.deliveredAtMs != null
+                                    ? strings.t('home.deliveredTag')
+                                    : strings.t('home.sentTag'),
                             style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.w600,
-                              color: msg.readAtMs != null ? tokens.accentPqcBadge : metaFg,
+                              color: msg.readAtMs != null
+                                  ? tokens.accentPqcBadge
+                                  : msg.deliveredAtMs != null
+                                      ? tokens.accentPrimary
+                                      : metaFg,
                             ),
                           ),
                         ],

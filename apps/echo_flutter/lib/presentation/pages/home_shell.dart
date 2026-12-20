@@ -18,6 +18,7 @@ import '../widgets/crypto_quiz_sheet.dart';
 import '../widgets/detail_panel.dart';
 import '../widgets/echo_glass_surface.dart';
 import '../widgets/global_search_dialog.dart';
+import '../widgets/window_controls_bar.dart';
 import 'auth_page.dart';
 import 'devices_page.dart';
 import 'settings_page.dart';
@@ -203,6 +204,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     final convId = ref.read(selectedConversationIdProvider);
     ref.invalidate(conversationsProvider);
     ref.invalidate(activeCallsProvider);
+    ref.invalidate(topologyGraphProvider);
     if (convId != null) {
       final key = (accountId: accountId, conversationId: convId);
       ref.invalidate(messagesProvider(key));
@@ -213,6 +215,25 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     try {
       final convs = await ref.read(echoApiProvider).listConversations(accountId);
       if (!mounted) return;
+      // If the currently-open conversation received new messages, immediately mark read & emit E2EE read receipt
+      if (convId != null) {
+        final openConv = convs.where((c) => c.id == convId).firstOrNull;
+        if (openConv != null && openConv.unreadCount > 0) {
+          await ref.read(echoApiProvider).updateConversationMeta(
+                accountId: accountId,
+                conversationId: convId,
+                markRead: true,
+              );
+          ref.invalidate(conversationsProvider);
+          final msgs = await ref.read(echoApiProvider).listMessages(accountId, convId);
+          final lastIncoming = msgs.where((m) => !m.isOutgoing && !m.isSystemAlert).lastOrNull;
+          if (lastIncoming != null) {
+            unawaited(
+              ref.read(echoApiProvider).sendReadReceipt(accountId, convId, lastIncoming.msgId),
+            );
+          }
+        }
+      }
       final unreadTotal = convs.where((c) => !c.muted).fold<int>(0, (acc, c) => acc + c.unreadCount);
       if (unreadTotal > _lastKnownUnreadTotal &&
           ref.read(uiPrefsProvider).desktopNotificationsEnabled) {
@@ -313,28 +334,36 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     if (text.isEmpty || _sending) return;
     final s = ref.read(stringsProvider);
 
-    // Inline `/poll Question | Opt1 | Opt2` command shortcut in composer
-    if (_editingTarget == null && text.startsWith('/poll ')) {
-      final args = text.substring(6).trim();
-      setState(() => _sending = true);
-      try {
-        await ref.read(echoApiProvider).sendWasmSlashCommand(
-              accountId: accountId,
-              conversationId: conv.id,
-              modId: 'org.echo.mod.poll',
-              cmd: '/poll',
-              args: args,
-            );
-        _composerCtrl.clear();
-        ref.invalidate(messagesProvider((accountId: accountId, conversationId: conv.id)));
-        ref.invalidate(conversationsProvider);
-        _scrollToBottom();
-      } on Object catch (e) {
-        _showToast(e.toString(), isError: true);
-      } finally {
-        if (mounted) setState(() => _sending = false);
+    // Dynamic `/` slash-command routing: matches ANY enabled WASM mod command (never hardcoded to `/poll`)
+    if (_editingTarget == null && text.startsWith('/')) {
+      final spaceIdx = text.indexOf(' ');
+      final cmd = spaceIdx > 0 ? text.substring(0, spaceIdx) : text;
+      final args = spaceIdx > 0 ? text.substring(spaceIdx + 1).trim() : '';
+      final mods = ref.read(wasmModsProvider).valueOrNull ?? const <WasmModView>[];
+      final matched = mods
+          .where((m) => m.enabled && m.slashCommands.contains(cmd))
+          .firstOrNull;
+      if (matched != null) {
+        setState(() => _sending = true);
+        try {
+          await ref.read(echoApiProvider).sendWasmSlashCommand(
+                accountId: accountId,
+                conversationId: conv.id,
+                modId: matched.id,
+                cmd: cmd,
+                args: args,
+              );
+          _composerCtrl.clear();
+          ref.invalidate(messagesProvider((accountId: accountId, conversationId: conv.id)));
+          ref.invalidate(conversationsProvider);
+          _scrollToBottom();
+        } on Object catch (e) {
+          _showToast(e.toString(), isError: true);
+        } finally {
+          if (mounted) setState(() => _sending = false);
+        }
+        return;
       }
-      return;
     }
 
     setState(() => _sending = true);
@@ -767,6 +796,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     final selectedConvId = ref.watch(selectedConversationIdProvider);
     final nodeHealth = ref.watch(nodeHealthProvider).valueOrNull;
     final activeCalls = ref.watch(activeCallsProvider).valueOrNull ?? const <ActiveCallView>[];
+    final enabledMods = (ref.watch(wasmModsProvider).valueOrNull ?? const <WasmModView>[])
+        .where((m) => m.enabled && m.slashCommands.isNotEmpty)
+        .toList();
 
     final conversations = convsAsync.valueOrNull ?? const <ConversationSummary>[];
     final activeConv = selectedConvId == null
@@ -864,6 +896,10 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                   children: [
                     Column(
                       children: [
+                        EchoFramelessTitleBar(
+                          tokens: tokens,
+                          title: '${s.t('app.title')} · $accountId',
+                        ),
                         if (activeCalls.isNotEmpty)
                           CallOverlayBar(
                             call: activeCalls.first,
@@ -1023,20 +1059,23 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                           _pickAndSendFile(accountId, activeConv),
                                       onPasteClipboardImage: () =>
                                           _pasteClipboardImage(accountId, activeConv),
-                                      onOpenWasmPoll: () async {
-                                        final poll = await showWasmPollDialog(
+                                      enabledMods: enabledMods,
+                                      onInvokeWasmModCommand: (mod, cmd) async {
+                                        final args = await showWasmModCommandDialog(
                                           context: context,
+                                          mod: mod,
+                                          command: cmd,
                                           tokens: tokens,
                                           strings: s,
                                         );
-                                        if (poll == null) return;
+                                        if (args == null) return;
                                         try {
                                           await ref.read(echoApiProvider).sendWasmSlashCommand(
                                                 accountId: accountId,
                                                 conversationId: activeConv.id,
-                                                modId: 'org.echo.mod.poll',
-                                                cmd: '/poll',
-                                                args: '${poll.question} | ${poll.optionsLine}',
+                                                modId: mod.id,
+                                                cmd: cmd,
+                                                args: args,
                                               );
                                           ref.invalidate(
                                             messagesProvider((
@@ -1252,6 +1291,21 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                         );
                                         ref.invalidate(conversationsProvider);
                                         _showToast(s.t('home.groupAnnouncementSaved'));
+                                      },
+                                      onGroupToggleRelay: (enabled) async {
+                                        await ref.read(echoApiProvider).groupSetRelay(
+                                              accountId,
+                                              activeConv.id,
+                                              enabled: enabled,
+                                            );
+                                        ref.invalidate(
+                                          groupInfoProvider((
+                                            accountId: accountId,
+                                            conversationId: activeConv.id,
+                                          )),
+                                        );
+                                        ref.invalidate(topologyGraphProvider);
+                                        _showToast(s.t('home.groupRelaySaved'));
                                       },
                                       onJumpToMessage: (mid) =>
                                           setState(() => _highlightedMsgId = mid),

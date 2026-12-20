@@ -156,6 +156,16 @@ abstract interface class EchoApi {
     String announcement,
   );
 
+  /// Toggles multi-hop group member message relay forwarding for a PQ-MLS group.
+  Future<GroupInfoView> groupSetRelay(
+    String accountId,
+    String conversationId, {
+    required bool enabled,
+  });
+
+  /// Returns the live vector topology graph for `accountId` (all contacts & groups).
+  Future<TopologyGraphView> getTopologyGraph(String accountId);
+
   /// Initiates an SFrame E2EE call (`echo-av`).
   Future<ActiveCallView> startCall(
     String accountId,

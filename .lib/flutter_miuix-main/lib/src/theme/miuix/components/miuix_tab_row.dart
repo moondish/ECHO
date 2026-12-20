@@ -54,10 +54,10 @@ class MiuixTabRowDefaults {
   static MiuixTabRowColors defaultColors(BuildContext context) {
     final colors = MiuixTheme.of(context).colors;
     return MiuixTabRowColors(
-      backgroundColor: colors.surface,
+      backgroundColor: Colors.transparent,
       contentColor: colors.onSurfaceVariantSummary,
-      selectedBackgroundColor: colors.surfaceContainer,
-      selectedContentColor: colors.onBackground,
+      selectedBackgroundColor: colors.primary,
+      selectedContentColor: colors.onPrimary,
     );
   }
 }
@@ -267,10 +267,10 @@ class _TabRowBaseState extends State<_TabRowBase> {
           child: Stack(
             children: [
               AnimatedPositioned(
-                duration: widget.contour && _lastSettled >= 0
+                duration: _lastSettled >= 0
                     ? const Duration(milliseconds: 200)
                     : Duration.zero,
-                curve: Curves.linear,
+                curve: MiuixMotion.standardDecelerate,
                 left: indicatorLeft,
                 top: 0,
                 bottom: 0,
@@ -323,14 +323,16 @@ class _TabRowBaseState extends State<_TabRowBase> {
           child: widget.contour
               ? DecoratedBox(
                   decoration: ShapeDecoration(
-                    color: colors.background(false),
+                    color: colors.background(false) == Colors.transparent
+                        ? MiuixTheme.of(context).colors.surfaceVariant
+                        : colors.background(false),
                     shape: MiuixSquircleBorder(
                       cornerRadius: widget.cornerRadius + padding,
                     ),
                   ),
                   child: body,
                 )
-              : ColoredBox(color: colors.background(false), child: body),
+              : body,
         );
       },
     );
@@ -387,12 +389,18 @@ class _TabItem extends StatelessWidget {
       ),
     );
     if (!contour && !selected) {
-      child = CustomPaint(
-        foregroundPainter: _InsetSquircleBorderPainter(
-          color: outlineColor,
-          radius: cornerRadius,
+      child = DecoratedBox(
+        decoration: ShapeDecoration(
+          color: MiuixTheme.of(context).colors.surfaceVariant.withValues(alpha: 0.35),
+          shape: MiuixSquircleBorder(cornerRadius: cornerRadius),
         ),
-        child: child,
+        child: CustomPaint(
+          foregroundPainter: _InsetSquircleBorderPainter(
+            color: outlineColor,
+            radius: cornerRadius,
+          ),
+          child: child,
+        ),
       );
     }
     return Semantics(

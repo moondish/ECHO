@@ -15,6 +15,7 @@ import 'package:echo_flutter/presentation/pages/settings_page.dart';
 import 'package:echo_flutter/presentation/theme/echo_theme_tokens.dart';
 import 'package:echo_flutter/presentation/widgets/call_overlay_bar.dart';
 import 'package:echo_flutter/presentation/widgets/markdown_message_body.dart';
+import 'package:echo_flutter/presentation/widgets/topology_graph_canvas.dart';
 import 'package:echo_flutter/presentation/widgets/wasm_card_renderer.dart';
 
 void main() {
@@ -147,6 +148,7 @@ void main() {
 
       final store = UiPrefsStore(customFile: File('${tmpDir.path}/ui_prefs.json'));
       const saved = UiPreferences(
+        uiScale: 1.15,
         fontScale: 1.05,
         appearanceMode: AppAppearanceMode.light,
         seedColorHex: '#12B886',
@@ -168,6 +170,7 @@ void main() {
       await store.save(saved);
 
       final reloaded = await store.load();
+      expect(reloaded.uiScale, closeTo(1.15, 0.001));
       expect(reloaded.fontScale, closeTo(1.05, 0.001));
       expect(reloaded.appearanceMode, AppAppearanceMode.light);
       expect(reloaded.seedColorHex, '#12B886');
@@ -329,9 +332,14 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('字体与显示（自动持久化保存）'), findsOneWidget);
 
-      // Verify MiuixSlider has full non-zero interactive width and font preset buttons adjust scale
-      final sliderSize = tester.getSize(find.byType(MiuixSlider));
+      // Verify both Global UI Scale & Font Scale MiuixSliders have non-zero interactive width
+      final sliders = tester.widgetList<MiuixSlider>(find.byType(MiuixSlider)).toList();
+      expect(sliders.length, 2);
+      final sliderSize = tester.getSize(find.byType(MiuixSlider).first);
       expect(sliderSize.width, greaterThan(100));
+      await tester.tap(find.text('110%'));
+      await tester.pumpAndSettle();
+      expect(find.text('全局界面缩放：110%'), findsOneWidget);
       await tester.tap(find.text('115%'));
       await tester.pumpAndSettle();
       expect(find.text('全局字体缩放：115%'), findsOneWidget);
@@ -464,6 +472,107 @@ void main() {
       await tester.tap(find.text('挂断'));
       await tester.pump();
       expect(hungUp, isTrue);
+    });
+
+    testWidgets('TopologyGraphCanvas renders live contact and multi-hop group graph cleanly', (
+      tester,
+    ) async {
+      final tokens = EchoThemeTokens.midnightOuroboros();
+      final strings = LangPackStore.resolve(
+        packs: const [LangPackStore.builtInZhCn, LangPackStore.builtInEnUs],
+        preferredCode: 'zh-CN',
+        systemLanguageTag: 'zh-CN',
+      );
+      const graph = TopologyGraphView(
+        accountId: 'Alice@127.0.0.1:7443',
+        homeNodeHost: '127.0.0.1:7443',
+        topologyMode: 'tree',
+        powerPolicy: 'smart',
+        maxHops: 4,
+        forwardedBytes: 2048,
+        nodes: [
+          TopologyNodeView(
+            id: 'me',
+            label: 'Alice@127.0.0.1:7443',
+            subtitle: 'Linux Desktop',
+            kind: 'self',
+            online: true,
+            rttMs: 0,
+          ),
+          TopologyNodeView(
+            id: 'server:127.0.0.1:7443',
+            label: '127.0.0.1:7443',
+            subtitle: '归属节点 · 3 ms',
+            kind: 'home_node',
+            online: true,
+            rttMs: 3,
+          ),
+          TopologyNodeView(
+            id: 'group:grp-1',
+            label: 'Relay Group',
+            subtitle: 'Epoch 2 · 3 人 · 多跳转发开',
+            kind: 'group',
+            online: true,
+          ),
+          TopologyNodeView(
+            id: 'peer:Bob@127.0.0.1:7443',
+            label: 'Bob',
+            subtitle: 'Bob@127.0.0.1:7443',
+            kind: 'peer',
+            online: true,
+          ),
+          TopologyNodeView(
+            id: 'peer:Carol@127.0.0.1:7443',
+            label: 'Carol',
+            subtitle: 'Carol@127.0.0.1:7443',
+            kind: 'peer',
+            online: true,
+          ),
+        ],
+        edges: [
+          TopologyEdgeView(
+            from: 'me',
+            to: 'server:127.0.0.1:7443',
+            kind: 'home_relay',
+            label: '3 ms',
+            hopIndex: 1,
+          ),
+          TopologyEdgeView(
+            from: 'me',
+            to: 'group:grp-1',
+            kind: 'group_member',
+            label: 'PQ-MLS E2',
+            hopIndex: 1,
+          ),
+          TopologyEdgeView(
+            from: 'me',
+            to: 'peer:Bob@127.0.0.1:7443',
+            kind: 'group_hop',
+            label: '第 1 跳转发',
+            hopIndex: 1,
+          ),
+          TopologyEdgeView(
+            from: 'peer:Bob@127.0.0.1:7443',
+            to: 'peer:Carol@127.0.0.1:7443',
+            kind: 'group_hop',
+            label: '第 2 跳转发',
+            hopIndex: 2,
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: TopologyGraphCanvas(graph: graph, tokens: tokens, strings: strings),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.textContaining('5 个节点 · 4 条链路'), findsOneWidget);
+      expect(find.text('TTL <= 4'), findsOneWidget);
     });
   });
 }

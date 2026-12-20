@@ -27,6 +27,7 @@ class ConversationDetailPanel extends ConsumerStatefulWidget {
     required this.onGroupAddMember,
     required this.onGroupRemoveMember,
     required this.onGroupUpdateAnnouncement,
+    required this.onGroupToggleRelay,
     required this.onJumpToMessage,
   });
 
@@ -43,6 +44,7 @@ class ConversationDetailPanel extends ConsumerStatefulWidget {
   final Future<void> Function(String memberId) onGroupAddMember;
   final Future<void> Function(String memberId) onGroupRemoveMember;
   final Future<void> Function(String announcement) onGroupUpdateAnnouncement;
+  final Future<void> Function(bool enabled) onGroupToggleRelay;
   final void Function(String msgId) onJumpToMessage;
 
   @override
@@ -328,6 +330,15 @@ class _ConversationDetailPanelState extends ConsumerState<ConversationDetailPane
               ),
             ),
           ),
+          const SizedBox(height: 10),
+          MiuixSwitchPreference(
+            title: s.t('home.groupRelayToggleTitle'),
+            summary: s.t('home.groupRelayToggleSummary'),
+            value: info.relayEnabled,
+            onChanged: (enabled) async {
+              await widget.onGroupToggleRelay(enabled);
+            },
+          ),
           const SizedBox(height: 14),
           Text(
             s.t('home.groupAnnouncementTitle'),
@@ -396,7 +407,7 @@ class _ConversationDetailPanelState extends ConsumerState<ConversationDetailPane
                       style: TextStyle(fontSize: 12, color: t.textPrimary),
                     ),
                   ),
-                  if (member.toLowerCase() != widget.accountId.toLowerCase())
+                  if (member != widget.accountId)
                     InkWell(
                       onTap: () => widget.onGroupRemoveMember(member),
                       child: Padding(

@@ -16,13 +16,14 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::auth::ServerError;
+use crate::pow::{PowAction, PowChallenge, PowChallengeEngine, PowSolution};
 use crate::rendezvous::PublicRendezvousRelay;
 use crate::store::memory_hot::MemoryHotStore;
 use crate::store::sqlite::SqliteStore;
 use crate::store::{
-    current_unix_ms, encode_hex, AccountBootstrapRequest, AccountRecord, DeviceRecord,
-    DeviceRevocationRecord, HotStore, OpaqueRecordRow, PreKeyRecord, ServerStore,
-    SessionTokenRecord,
+    current_unix_ms, encode_hex, extract_uid_local_part, AccountBootstrapRequest, AccountRecord,
+    AuthStoreConfig, DeviceRecord, DeviceRevocationRecord, HotStore, OpaqueRecordRow,
+    PreKeyRecord, ServerStore, SessionTokenRecord,
 };
 
 /// Default offline mailbox envelope TTL (30 days in milliseconds).
@@ -90,6 +91,13 @@ pub enum NodeRpcRequest {
         /// Ephemeral rendezvous pair token.
         pair_token: [u8; 32],
     },
+    /// v2.1: Request a single-use Proof-of-Work challenge for registration or login.
+    RequestPowChallenge {
+        /// Protected action (`Register` or `Login`).
+        action: PowAction,
+        /// Exact case-sensitive federated UID being registered or authenticated.
+        uid: String,
+    },
     /// v2.1: Atomically bootstrap an account, OPAQUE record, initial device, PreKeys, and optional backup.
     AccountBootstrap {
         /// Atomic registration payload.
@@ -98,6 +106,17 @@ pub enum NodeRpcRequest {
         initial_session_token_hash: Option<[u8; 32]>,
         /// Optional expiration timestamp in Unix ms for the initial session token.
         session_expires_at: Option<u64>,
+        /// Proof-of-Work solution required when the node enables `registration_pow`.
+        #[serde(default)]
+        pow_solution: Option<PowSolution>,
+    },
+    /// v2.1: Submit login Proof-of-Work and verify exact case-sensitive account existence on the node.
+    VerifyLoginPow {
+        /// Exact case-sensitive federated UID being logged in.
+        uid: String,
+        /// Proof-of-Work solution required when the node enables `login_pow`.
+        #[serde(default)]
+        pow_solution: Option<PowSolution>,
     },
     /// v2.1: Fetch persisted account identity, OPAQUE verifier, and active devices.
     FetchAccount {
@@ -155,10 +174,19 @@ pub enum NodeRpcResponse {
         /// Encrypted coordinate packets.
         coords: Vec<Vec<u8>>,
     },
+    /// v2.1: Issued single-use Proof-of-Work challenge (or `required: false` if disabled by operator).
+    PowChallengeIssued(PowChallenge),
     /// v2.1: Account bootstrap completed in a single cold-store transaction.
     AccountBootstrapped {
         /// Registered account UID.
         uid: String,
+    },
+    /// v2.1: Login Proof-of-Work and exact case-sensitive node account verification succeeded.
+    LoginAuthorized {
+        /// Canonical registered UID on this node.
+        uid: String,
+        /// Verified PoW difficulty bits (`None` if disabled by node operator).
+        pow_bits: Option<u8>,
     },
     /// v2.1: Persisted account, OPAQUE record, and active devices snapshot.
     AccountInfo {
@@ -206,6 +234,8 @@ pub struct NodeServerState {
     pub rendezvous: Mutex<PublicRendezvousRelay>,
     /// Broadcast notifier triggered on every `MailboxDeliver` for sub-ms `MailboxWait` wakeups.
     pub mailbox_notify: tokio::sync::broadcast::Sender<Vec<u8>>,
+    /// Operator-configurable Proof-of-Work challenge issuer & single-use verifier.
+    pub pow: PowChallengeEngine,
 }
 
 impl NodeServerState {
@@ -216,11 +246,23 @@ impl NodeServerState {
         Ok(Self::with_stores(public_rendezvous_only, store, hot))
     }
 
-    /// Creates a new shared server state with explicit cold [`ServerStore`] and hot [`HotStore`].
+    /// Creates a new shared server state with explicit cold [`ServerStore`] and hot [`HotStore`],
+    /// using default [`AuthStoreConfig`] (`registration_pow = "auto"`, `login_pow = "auto"`).
     pub fn with_stores(
         public_rendezvous_only: bool,
         store: Arc<dyn ServerStore>,
         hot: Arc<dyn HotStore>,
+    ) -> Arc<Self> {
+        Self::with_stores_and_auth(public_rendezvous_only, store, hot, AuthStoreConfig::default())
+    }
+
+    /// Creates a new shared server state with explicit cold [`ServerStore`], hot [`HotStore`],
+    /// and operator-configured [`AuthStoreConfig`].
+    pub fn with_stores_and_auth(
+        public_rendezvous_only: bool,
+        store: Arc<dyn ServerStore>,
+        hot: Arc<dyn HotStore>,
+        auth_config: AuthStoreConfig,
     ) -> Arc<Self> {
         let (mailbox_notify, _) = tokio::sync::broadcast::channel(1024);
         Arc::new(Self {
@@ -229,6 +271,7 @@ impl NodeServerState {
             hot,
             rendezvous: Mutex::new(PublicRendezvousRelay::default()),
             mailbox_notify,
+            pow: PowChallengeEngine::new(auth_config),
         })
     }
 }
@@ -255,9 +298,13 @@ pub async fn bind_node_server_with_state(
         .map_err(|e| ServerError::InvalidRequest(format!("local_addr failed: {e}")))?;
 
     info!(
-        "echo-server listening on {local_addr} (public_rendezvous_only={}, store={})",
+        "echo-server listening on {local_addr} (public_rendezvous_only={}, store={}, registration_pow={}({}b), login_pow={}({}b))",
         state.public_rendezvous_only,
-        state.store.backend_name()
+        state.store.backend_name(),
+        state.pow.config().registration_pow,
+        state.pow.config().effective_registration_pow_bits(),
+        state.pow.config().login_pow,
+        state.pow.config().effective_login_pow_bits(),
     );
 
     let handle = tokio::spawn(async move {
@@ -481,14 +528,32 @@ pub async fn dispatch_rpc(req: NodeRpcRequest, state: &NodeServerState) -> NodeR
                         message: e.to_string(),
                     },
                 },
+                NodeRpcRequest::RequestPowChallenge { action, uid } => {
+                    match state.pow.issue_challenge(action, &uid) {
+                        Ok(challenge) => NodeRpcResponse::PowChallengeIssued(challenge),
+                        Err(e) => NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 NodeRpcRequest::AccountBootstrap {
                     req,
                     initial_session_token_hash,
                     session_expires_at,
+                    pow_solution,
                 } => {
                     let uid = req.account.uid.clone();
                     let device_id = req.initial_device.device_id.clone();
                     let created_at = req.account.created_at;
+                    if let Err(e) =
+                        state
+                            .pow
+                            .verify_and_consume(PowAction::Register, &uid, pow_solution.as_ref())
+                    {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
                     if let Err(e) = state.store.register_account_bootstrap(*req) {
                         return NodeRpcResponse::Error {
                             message: e.to_string(),
@@ -512,8 +577,48 @@ pub async fn dispatch_rpc(req: NodeRpcRequest, state: &NodeServerState) -> NodeR
                         .append_audit_event(&uid, "account_registered", None, created_at);
                     NodeRpcResponse::AccountBootstrapped { uid }
                 }
+                NodeRpcRequest::VerifyLoginPow { uid, pow_solution } => {
+                    let pow_bits = match state.pow.verify_and_consume(
+                        PowAction::Login,
+                        &uid,
+                        pow_solution.as_ref(),
+                    ) {
+                        Ok(bits) => bits,
+                        Err(e) => {
+                            return NodeRpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    };
+                    let account = match resolve_account_strict_case(state, &uid) {
+                        Ok(Some(acc)) => acc,
+                        Ok(None) => {
+                            return NodeRpcResponse::Error {
+                                message: ServerError::Unauthorized(format!(
+                                    "account '{uid}' is not registered on this node (case-sensitive)"
+                                ))
+                                .to_string(),
+                            };
+                        }
+                        Err(e) => {
+                            return NodeRpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    };
+                    let _ = state.store.append_audit_event(
+                        &account.uid,
+                        "login_pow_verified",
+                        None,
+                        current_unix_ms(),
+                    );
+                    NodeRpcResponse::LoginAuthorized {
+                        uid: account.uid,
+                        pow_bits,
+                    }
+                }
                 NodeRpcRequest::FetchAccount { uid } => {
-                    let account = match state.store.get_account(&uid) {
+                    let account = match resolve_account_strict_case(state, &uid) {
                         Ok(v) => v,
                         Err(e) => {
                             return NodeRpcResponse::Error {
@@ -521,7 +626,11 @@ pub async fn dispatch_rpc(req: NodeRpcRequest, state: &NodeServerState) -> NodeR
                             };
                         }
                     };
-                    let opaque_record = match state.store.get_opaque_record(&uid) {
+                    let canonical_uid = account
+                        .as_ref()
+                        .map(|a| a.uid.as_str())
+                        .unwrap_or(uid.as_str());
+                    let opaque_record = match state.store.get_opaque_record(canonical_uid) {
                         Ok(v) => v,
                         Err(e) => {
                             return NodeRpcResponse::Error {
@@ -529,7 +638,7 @@ pub async fn dispatch_rpc(req: NodeRpcRequest, state: &NodeServerState) -> NodeR
                             };
                         }
                     };
-                    let devices = match state.store.list_devices(&uid) {
+                    let devices = match state.store.list_devices(canonical_uid) {
                         Ok(v) => v,
                         Err(e) => {
                             return NodeRpcResponse::Error {
@@ -582,6 +691,20 @@ pub async fn dispatch_rpc(req: NodeRpcRequest, state: &NodeServerState) -> NodeR
             }
         }
     }
+}
+
+/// Resolves an account strictly case-sensitively: tries exact `uid` first, then falls back to
+/// exact case-sensitive local username (`<user>` before `@`) on this node so host/port aliases
+/// (`Alice@127.0.0.1` vs `Alice@127.0.0.1:7443`) resolve cleanly while `alice` never matches `Alice`.
+fn resolve_account_strict_case(
+    state: &NodeServerState,
+    uid: &str,
+) -> Result<Option<AccountRecord>, ServerError> {
+    if let Some(acc) = state.store.get_account(uid)? {
+        return Ok(Some(acc));
+    }
+    let local_part = extract_uid_local_part(uid)?;
+    state.store.get_account_by_local_part(local_part)
 }
 
 /// Cache-aside session verification (`PLAN.md` §6.6) with graceful degradation

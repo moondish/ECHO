@@ -52,7 +52,7 @@ flutter build linux --release
 
 BUNDLE_LIB_DIR="$APP_DIR/build/linux/x64/release/bundle/lib"
 mkdir -p "$BUNDLE_LIB_DIR"
-cp "$ROOT_DIR/target/release/"libecho_{bridge,crypto,storage,net,av,wasm_runtime}.so "$BUNDLE_LIB_DIR/"
+install -m 755 "$ROOT_DIR/target/release/"libecho_{bridge,crypto,storage,net,av,wasm_runtime}.so "$BUNDLE_LIB_DIR/"
 
 echo ""
 echo "Build succeeded!"

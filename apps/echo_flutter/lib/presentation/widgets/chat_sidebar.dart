@@ -235,7 +235,7 @@ class ChatSidebar extends StatelessWidget {
                 Expanded(
                   child: MiuixTextField(
                     controller: filterController,
-                    label: strings.t('home.filterHint'), useLabelAsPlaceholder: true,
+                    singleLine: true,
                   ),
                 ),
                 const SizedBox(width: 6),

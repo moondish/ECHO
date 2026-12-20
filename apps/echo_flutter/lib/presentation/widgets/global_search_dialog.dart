@@ -199,32 +199,51 @@ Future<ConversationSummary?> showForwardMessageDialog({
   );
 }
 
-/// Opens a modal to compose a sandboxed WASM `/poll` card (`Question | Option 1 | Option 2`).
-Future<({String question, String optionsLine})?> showWasmPollDialog({
+/// Opens a generic, dynamic modal to invoke ANY enabled WASM mod slash command
+/// (`/poll`, `/todo`, `/meet`, `/calc`, `/roll`, or custom installed mods).
+Future<String?> showWasmModCommandDialog({
   required BuildContext context,
+  required WasmModView mod,
+  required String command,
   required EchoThemeTokens tokens,
   required EchoStrings strings,
 }) async {
-  final qCtrl = TextEditingController();
-  final optsCtrl = TextEditingController();
-  final result = await showDialog<({String question, String optionsLine})>(
+  final argsCtrl = TextEditingController();
+  final usageHint = switch (command) {
+    '/poll' => strings.t('home.modHintPoll'),
+    '/todo' => strings.t('home.modHintTodo'),
+    '/meet' => strings.t('home.modHintMeet'),
+    '/calc' => strings.t('home.modHintCalc'),
+    '/roll' => strings.t('home.modHintRoll'),
+    _ => strings.t('home.modHintCustom'),
+  };
+
+  final result = await showDialog<String>(
     context: context,
     builder: (ctx) => AlertDialog(
       backgroundColor: tokens.surfaceBgSidebar,
-      title: Text(strings.t('home.wasmPollTitle')),
+      title: Text(strings.t('home.modCmdDialogTitle', {'name': mod.name, 'cmd': command})),
       content: SizedBox(
-        width: 440,
+        width: 480,
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            MiuixTextField(
-              controller: qCtrl,
-              label: strings.t('home.wasmPollQuestionHint'), useLabelAsPlaceholder: true,
+            Text(
+              usageHint,
+              style: TextStyle(fontSize: 12, color: tokens.textSecondary),
             ),
             const SizedBox(height: 10),
             MiuixTextField(
-              controller: optsCtrl,
-              label: strings.t('home.wasmPollOptionsHint'), useLabelAsPlaceholder: true,
+              controller: argsCtrl,
+              label: strings.t('home.modCmdArgsHint'),
+              useLabelAsPlaceholder: true,
+              autofocus: true,
+              onSubmitted: (v) {
+                final trimmed = v.trim();
+                if (trimmed.isEmpty && command != '/roll') return;
+                Navigator.of(ctx).pop(trimmed);
+              },
             ),
           ],
         ),
@@ -232,22 +251,20 @@ Future<({String question, String optionsLine})?> showWasmPollDialog({
       actions: [
         EchoActionButton(
           label: strings.t('common.cancel'),
-                              onPressed: () => Navigator.of(ctx).pop(),
+          onPressed: () => Navigator.of(ctx).pop(),
         ),
         EchoActionButton(
-          label: strings.t('home.wasmPollSend'),
+          label: strings.t('home.modCmdSend'),
           primary: true,
-                    onPressed: () {
-            final q = qCtrl.text.trim();
-            final opts = optsCtrl.text.trim();
-            if (q.isEmpty || opts.isEmpty) return;
-            Navigator.of(ctx).pop((question: q, optionsLine: opts));
+          onPressed: () {
+            final trimmed = argsCtrl.text.trim();
+            if (trimmed.isEmpty && command != '/roll') return;
+            Navigator.of(ctx).pop(trimmed);
           },
         ),
       ],
     ),
   );
-  qCtrl.dispose();
-  optsCtrl.dispose();
+  argsCtrl.dispose();
   return result;
 }
