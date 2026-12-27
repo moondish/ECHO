@@ -1,4 +1,4 @@
-//! Sealed-Sender Idempotent Offline Mailbox (`PLAN.md` §4.5):
+//! Sealed-Sender Idempotent Offline Mailbox (`PLAN_v2.1.md` §4.5):
 //! - Blinded `DeliveryCapability` token verification in constant time (`subtle::ConstantTimeEq`)
 //!   without revealing sender `uid@node` to the server.
 //! - Content-addressed idempotent deduplication:

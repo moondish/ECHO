@@ -9,13 +9,19 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::StorageError;
+
+/// Current local SQLCipher schema version tracked in `PRAGMA user_version`.
+pub const VAULT_SCHEMA_VERSION: i32 = 2;
+
+/// Bounded writer channel capacity providing backpressure under sustained disk stall.
+pub const WRITER_QUEUE_CAPACITY: usize = 4096;
 
 /// Maximum operations batched into a single SQLite transaction before flushing.
 pub const GROUP_COMMIT_MAX_OPS: usize = 200;
@@ -98,7 +104,7 @@ enum WriteOp {
 
 /// Multi-reader, single-group-commit-writer SQLCipher vault handle.
 pub struct SqlCipherVault {
-    writer_tx: mpsc::Sender<WriteOp>,
+    writer_tx: mpsc::SyncSender<WriteOp>,
     writer_thread: Option<thread::JoinHandle<()>>,
     readers: Vec<Arc<Mutex<Connection>>>,
     next_reader: std::sync::atomic::AtomicUsize,
@@ -136,7 +142,7 @@ impl SqlCipherVault {
         }
 
         // 3. Spawn dedicated single writer thread with 10ms / 200-op group commit merger.
-        let (tx, rx) = mpsc::channel::<WriteOp>();
+        let (tx, rx) = mpsc::sync_channel::<WriteOp>(WRITER_QUEUE_CAPACITY);
         let writer_thread = thread::Builder::new()
             .name("echo-storage-writer".into())
             .spawn(move || writer_loop(writer_conn, rx))
@@ -286,12 +292,47 @@ impl SqlCipherVault {
         Ok(out)
     }
 
-    /// Performs local encrypted FTS5 full-text search across all stored messages.
+    /// Looks up a single message by `(conversation_id, msg_id)` via index without scanning 500 rows.
+    pub fn get_message_by_id(
+        &self,
+        conversation_id: &str,
+        msg_id: &str,
+    ) -> Result<Option<StoredMessage>, StorageError> {
+        let reader = self.pick_reader();
+        let conn = reader.lock().map_err(|_| StorageError::InvalidHandle)?;
+        let row = conn
+            .query_row(
+                "SELECT msg_id, conversation_id, sender_uid, sender_device_id, sent_at_ms, body, expires_at_ms
+                 FROM messages
+                 WHERE conversation_id = ?1 AND msg_id = ?2
+                 LIMIT 1",
+                params![conversation_id, msg_id],
+                |r| {
+                    Ok(StoredMessage {
+                        msg_id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        sender_uid: r.get(2)?,
+                        sender_device_id: r.get(3)?,
+                        sent_at_ms: r.get(4)?,
+                        body: r.get(5)?,
+                        expires_at_ms: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Performs local encrypted FTS5 full-text search across all non-expired stored messages.
+    ///
+    /// Safely escapes user punctuation (`-`, `:`, `@`, `"`, `*`, parentheses) into quoted FTS5
+    /// phrase tokens so arbitrary user input never triggers SQLite FTS5 query syntax errors.
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StorageError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
+        let safe_fts = sanitize_fts5_query(query);
+        if safe_fts.is_empty() {
             return Ok(Vec::new());
         }
+        let now_ms = current_unix_ms_i64();
         let reader = self.pick_reader();
         let conn = reader.lock().map_err(|_| StorageError::InvalidHandle)?;
         let mut stmt = conn.prepare_cached(
@@ -299,10 +340,11 @@ impl SqlCipherVault {
              FROM messages_fts f
              JOIN messages m ON m.rowid = f.rowid
              WHERE messages_fts MATCH ?1
+               AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?2)
              ORDER BY m.sent_at_ms DESC
-             LIMIT ?2",
+             LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![trimmed, limit as i64], |r| {
+        let rows = stmt.query_map(params![safe_fts, now_ms, limit as i64], |r| {
             Ok(SearchHit {
                 msg_id: r.get(0)?,
                 conversation_id: r.get(1)?,
@@ -359,8 +401,9 @@ fn open_encrypted_connection(
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
     let conn = Connection::open_with_flags(path, flags)?;
-    // Apply raw 256-bit SQLCipher key (bypasses PBKDF2 since key is already Argon2id-derived).
-    conn.pragma_update(None, "key", format!("x'{hex_key}'"))?;
+    // Apply raw 256-bit SQLCipher key in a zeroizing buffer so the hex key never lingers on heap.
+    let pragma_key = Zeroizing::new(format!("x'{hex_key}'"));
+    conn.pragma_update(None, "key", pragma_key.as_str())?;
     conn.pragma_update(None, "cipher_page_size", 4096)?;
     conn.pragma_update(None, "cipher_memory_security", "ON")?;
     if !read_only {
@@ -401,6 +444,9 @@ fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         CREATE INDEX IF NOT EXISTS idx_messages_conv_time
             ON messages(conversation_id, sent_at_ms);
 
+        CREATE INDEX IF NOT EXISTS idx_messages_conv_msgid
+            ON messages(conversation_id, msg_id);
+
         CREATE TABLE IF NOT EXISTS seen_msg_tombstones (
             conversation_id TEXT NOT NULL,
             sender_uid TEXT NOT NULL,
@@ -429,7 +475,29 @@ fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             INSERT INTO messages_fts(rowid, body) VALUES (new.id, new.body);
         END;",
     )?;
+    let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver < VAULT_SCHEMA_VERSION {
+        conn.pragma_update(None, "user_version", VAULT_SCHEMA_VERSION)?;
+    }
     Ok(())
+}
+
+fn current_unix_ms_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn sanitize_fts5_query(raw: &str) -> String {
+    let mut phrases = Vec::new();
+    for token in raw.split_whitespace() {
+        let cleaned = token.replace('"', "\"\"");
+        if !cleaned.is_empty() {
+            phrases.push(format!("\"{cleaned}\""));
+        }
+    }
+    phrases.join(" ")
 }
 
 fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteOp>) {
@@ -451,11 +519,24 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteOp>) {
                 }
                 Ok(op) => batch.push(op),
                 Err(mpsc::TryRecvError::Empty) => {
-                    if Instant::now() >= deadline {
-                        break;
+                    // When multiple writers are active (`batch.len() >= 2`), coalesce up to a brief
+                    // slice within `GROUP_COMMIT_MAX_WAIT`; for single interactive writes, flush at
+                    // once to preserve sub-ms latency.
+                    let now = Instant::now();
+                    if batch.len() >= 2 && now < deadline {
+                        let wait = (deadline - now).min(Duration::from_micros(250));
+                        match rx.recv_timeout(wait) {
+                            Ok(WriteOp::Shutdown) => {
+                                execute_batch(&mut conn, &mut batch);
+                                return;
+                            }
+                            Ok(op) => {
+                                batch.push(op);
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    // Yield briefly only if more ops might arrive, otherwise flush immediately
-                    // for single interactive writes to keep tail latency minimal.
                     break;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => break,
@@ -466,54 +547,64 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteOp>) {
     }
 }
 
+fn fail_op(op: WriteOp, err_msg: String) {
+    let err = StorageError::CommitFailed(err_msg);
+    match op {
+        WriteOp::InsertMessage { ack, .. } => {
+            let _ = ack.send(Err(err));
+        }
+        WriteOp::InsertBatch { ack, .. } => {
+            let _ = ack.send(Err(err));
+        }
+        WriteOp::RecallMessage { ack, .. } => {
+            let _ = ack.send(Err(err));
+        }
+        WriteOp::PurgeExpired { ack, .. } => {
+            let _ = ack.send(Err(err));
+        }
+        WriteOp::DeleteConversation { ack, .. } => {
+            let _ = ack.send(Err(err));
+        }
+        WriteOp::ReassignConversation { ack, .. } => {
+            let _ = ack.send(Err(err));
+        }
+        WriteOp::UpdateMessageBody { ack, .. } => {
+            let _ = ack.send(Err(err));
+        }
+        WriteOp::Shutdown => {}
+    }
+}
+
+type BatchNotifyFn = Box<dyn FnOnce(Option<&str>)>;
+
 fn execute_batch(conn: &mut Connection, batch: &mut Vec<WriteOp>) {
     if batch.is_empty() {
         return;
     }
 
-    let tx_res = conn.transaction();
-    let tx = match tx_res {
+    let tx = match conn.transaction() {
         Ok(t) => t,
         Err(e) => {
+            let msg = e.to_string();
             for op in batch.drain(..) {
-                let err_msg = e.to_string();
-                match op {
-                    WriteOp::InsertMessage { ack, .. } => {
-                        let _ = ack.send(Err(StorageError::InvalidArg(err_msg)));
-                    }
-                    WriteOp::InsertBatch { ack, .. } => {
-                        let _ = ack.send(Err(StorageError::InvalidArg(err_msg)));
-                    }
-                    WriteOp::RecallMessage { ack, .. } => {
-                        let _ = ack.send(Err(StorageError::InvalidArg(err_msg)));
-                    }
-                    WriteOp::PurgeExpired { ack, .. } => {
-                        let _ = ack.send(Err(StorageError::InvalidArg(err_msg)));
-                    }
-                    WriteOp::DeleteConversation { ack, .. } => {
-                        let _ = ack.send(Err(StorageError::InvalidArg(err_msg)));
-                    }
-                    WriteOp::ReassignConversation { ack, .. } => {
-                        let _ = ack.send(Err(StorageError::InvalidArg(err_msg)));
-                    }
-                    WriteOp::UpdateMessageBody { ack, .. } => {
-                        let _ = ack.send(Err(StorageError::InvalidArg(err_msg)));
-                    }
-                    WriteOp::Shutdown => {}
-                }
+                fail_op(op, msg.clone());
             }
             return;
         }
     };
 
-    let mut results: Vec<Box<dyn FnOnce()>> = Vec::with_capacity(batch.len());
+    let mut notifications: Vec<BatchNotifyFn> = Vec::with_capacity(batch.len());
 
     for op in batch.drain(..) {
         match op {
             WriteOp::InsertMessage { msg, ack } => {
                 let res = insert_one_in_tx(&tx, &msg);
-                results.push(Box::new(move || {
-                    let _ = ack.send(res);
+                notifications.push(Box::new(move |commit_err| {
+                    let final_res = match commit_err {
+                        Some(m) => Err(StorageError::CommitFailed(m.to_owned())),
+                        None => res,
+                    };
+                    let _ = ack.send(final_res);
                 }));
             }
             WriteOp::InsertBatch { msgs, ack } => {
@@ -533,8 +624,12 @@ fn execute_batch(conn: &mut Connection, batch: &mut Vec<WriteOp>) {
                     Some(e) => Err(e),
                     None => Ok(inserted),
                 };
-                results.push(Box::new(move || {
-                    let _ = ack.send(res);
+                notifications.push(Box::new(move |commit_err| {
+                    let final_res = match commit_err {
+                        Some(m) => Err(StorageError::CommitFailed(m.to_owned())),
+                        None => res,
+                    };
+                    let _ = ack.send(final_res);
                 }));
             }
             WriteOp::RecallMessage {
@@ -553,28 +648,49 @@ fn execute_batch(conn: &mut Connection, batch: &mut Vec<WriteOp>) {
                     &msg_id,
                     tombstoned_at_ms,
                 );
-                results.push(Box::new(move || {
-                    let _ = ack.send(res);
+                notifications.push(Box::new(move |commit_err| {
+                    let final_res = match commit_err {
+                        Some(m) => Err(StorageError::CommitFailed(m.to_owned())),
+                        None => res,
+                    };
+                    let _ = ack.send(final_res);
                 }));
             }
             WriteOp::PurgeExpired { now_ms, ack } => {
                 let res = purge_expired_in_tx(&tx, now_ms);
-                results.push(Box::new(move || {
-                    let _ = ack.send(res);
+                notifications.push(Box::new(move |commit_err| {
+                    let final_res = match commit_err {
+                        Some(m) => Err(StorageError::CommitFailed(m.to_owned())),
+                        None => res,
+                    };
+                    let _ = ack.send(final_res);
                 }));
             }
             WriteOp::DeleteConversation {
                 conversation_id,
                 ack,
             } => {
-                let res = tx
-                    .execute(
+                let now_ms = current_unix_ms_i64();
+                let res = (|| -> Result<usize, StorageError> {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO seen_msg_tombstones
+                            (conversation_id, sender_uid, sender_device_id, msg_id, tombstoned_at_ms)
+                         SELECT conversation_id, sender_uid, sender_device_id, msg_id, ?2
+                         FROM messages WHERE conversation_id = ?1",
+                        params![conversation_id, now_ms],
+                    )?;
+                    let deleted = tx.execute(
                         "DELETE FROM messages WHERE conversation_id = ?1",
                         params![conversation_id],
-                    )
-                    .map_err(StorageError::from);
-                results.push(Box::new(move || {
-                    let _ = ack.send(res);
+                    )?;
+                    Ok(deleted)
+                })();
+                notifications.push(Box::new(move |commit_err| {
+                    let final_res = match commit_err {
+                        Some(m) => Err(StorageError::CommitFailed(m.to_owned())),
+                        None => res,
+                    };
+                    let _ = ack.send(final_res);
                 }));
             }
             WriteOp::ReassignConversation {
@@ -583,6 +699,15 @@ fn execute_batch(conn: &mut Connection, batch: &mut Vec<WriteOp>) {
                 ack,
             } => {
                 let res = (|| -> Result<usize, StorageError> {
+                    let _ = tx.execute(
+                        "UPDATE OR IGNORE seen_msg_tombstones
+                         SET conversation_id = ?1 WHERE conversation_id = ?2",
+                        params![to_conversation_id, from_conversation_id],
+                    )?;
+                    let _ = tx.execute(
+                        "DELETE FROM seen_msg_tombstones WHERE conversation_id = ?1",
+                        params![from_conversation_id],
+                    )?;
                     let moved = tx.execute(
                         "UPDATE OR IGNORE messages SET conversation_id = ?1 WHERE conversation_id = ?2",
                         params![to_conversation_id, from_conversation_id],
@@ -593,8 +718,12 @@ fn execute_batch(conn: &mut Connection, batch: &mut Vec<WriteOp>) {
                     )?;
                     Ok(moved)
                 })();
-                results.push(Box::new(move || {
-                    let _ = ack.send(res);
+                notifications.push(Box::new(move |commit_err| {
+                    let final_res = match commit_err {
+                        Some(m) => Err(StorageError::CommitFailed(m.to_owned())),
+                        None => res,
+                    };
+                    let _ = ack.send(final_res);
                 }));
             }
             WriteOp::UpdateMessageBody {
@@ -610,17 +739,31 @@ fn execute_batch(conn: &mut Connection, batch: &mut Vec<WriteOp>) {
                     )
                     .map(|changed| changed > 0)
                     .map_err(StorageError::from);
-                results.push(Box::new(move || {
-                    let _ = ack.send(res);
+                notifications.push(Box::new(move |commit_err| {
+                    let final_res = match commit_err {
+                        Some(m) => Err(StorageError::CommitFailed(m.to_owned())),
+                        None => res,
+                    };
+                    let _ = ack.send(final_res);
                 }));
             }
             WriteOp::Shutdown => {}
         }
     }
 
-    let _ = tx.commit();
-    for notify in results {
-        notify();
+    // NEVER discard `tx.commit()` failures — propagate commit errors to all waiters in the batch!
+    match tx.commit() {
+        Ok(()) => {
+            for notify in notifications {
+                notify(None);
+            }
+        }
+        Err(e) => {
+            let err_str = e.to_string();
+            for notify in notifications {
+                notify(Some(&err_str));
+            }
+        }
     }
 }
 

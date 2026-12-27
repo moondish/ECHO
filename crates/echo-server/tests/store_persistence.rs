@@ -129,7 +129,7 @@ fn verify_opaque_login_against_store(
 /// Shared conformance suite executed identically against BOTH `SqliteStore` (WP-8A)
 /// and `MariaDbStore` (WP-8B).
 fn run_store_conformance_suite(store: &dyn ServerStore) -> TestResult {
-    let ts = 1_700_000_000_000u64;
+    let ts = echo_server::store::current_unix_ms();
     let boot = make_bootstrap("alice@conformance.echo", b"pass-conformance", "dev-a1", ts)?;
     store.register_account_bootstrap(boot.clone())?;
 
@@ -283,7 +283,7 @@ fn generic_store_conformance_suite_sqlite_and_mariadb() -> TestResult {
 fn sqlite_restart_persistence_opaque_login_and_file_permissions() -> TestResult {
     let dir = tempdir()?;
     let db_path = dir.path().join("echo-server.db");
-    let ts = 1_700_000_100_000u64;
+    let ts = echo_server::store::current_unix_ms();
     let tok_hash = hash_session_token(b"persist-session-token");
     let queue = b"bob-offline-q";
     let cap = [0x44u8; 32];
@@ -330,7 +330,7 @@ fn sqlite_restart_persistence_opaque_login_and_file_permissions() -> TestResult 
 }
 
 fn verify_concurrent_prekey_pop(store: Arc<dyn ServerStore>) -> TestResult {
-    let ts = 1_700_000_200_000u64;
+    let ts = echo_server::store::current_unix_ms();
     let boot = make_bootstrap("carol@node.echo", b"pass-carol", "dev-concurrent", ts)?;
     store.register_account_bootstrap(boot)?;
 
@@ -408,7 +408,7 @@ async fn immediate_device_revocation_deletes_tokens_prekeys_and_broadcasts() -> 
     let hot: Arc<dyn HotStore> = Arc::new(MemoryHotStore::new());
     let state = NodeServerState::with_stores(false, Arc::clone(&store), Arc::clone(&hot));
 
-    let ts = 1_700_000_300_000u64;
+    let ts = echo_server::store::current_unix_ms();
     let boot = make_bootstrap("dave@node.echo", b"pass-dave", "dev-dave-1", ts)?;
     let token_hash = hash_session_token(b"dave-raw-token");
 
@@ -462,6 +462,22 @@ async fn immediate_device_revocation_deletes_tokens_prekeys_and_broadcasts() -> 
     // Subscribe to chan:revocation before revoking.
     let mut rev_rx = hot.subscribe_revocations();
 
+    // Unauthenticated RevokeDevice MUST fail!
+    let unauth_rev = dispatch_rpc(
+        NodeRpcRequest::RevokeDevice {
+            revocation: DeviceRevocationRecord {
+                device_id: "dev-dave-1".to_owned(),
+                uid: "dave@node.echo".to_owned(),
+                revocation_cert: b"signed-revoke-dave-1".to_vec(),
+                revoked_at: ts + 2000,
+            },
+            session_token: None,
+        },
+        &state,
+    )
+    .await;
+    assert!(matches!(unauth_rev, NodeRpcResponse::Error { .. }));
+
     let rev_resp = dispatch_rpc(
         NodeRpcRequest::RevokeDevice {
             revocation: DeviceRevocationRecord {
@@ -470,6 +486,7 @@ async fn immediate_device_revocation_deletes_tokens_prekeys_and_broadcasts() -> 
                 revocation_cert: b"signed-revoke-dave-1".to_vec(),
                 revoked_at: ts + 2000,
             },
+            session_token: Some(b"dave-raw-token".to_vec()),
         },
         &state,
     )
@@ -580,7 +597,7 @@ fn sqlite_to_mariadb_migration_dry_run_full_incremental_and_login_regression() -
     let sqlite = SqliteStore::open(&dir.path().join("src.db"), 4, 10, 200)?;
     let mariadb = MariaDbStore::open_file_backed(&dir.path().join("dst_mariadb.json"))?;
 
-    let ts = 1_700_000_400_000u64;
+    let ts = echo_server::store::current_unix_ms().saturating_sub(20_000);
     sqlite.register_account_bootstrap(make_bootstrap(
         "alice@migrate.echo",
         b"alice-pass-1",
@@ -663,7 +680,7 @@ async fn multi_instance_mariadb_redis_pubsub_and_redis_down_fallback() -> TestRe
     let node_a = NodeServerState::with_stores(false, Arc::new(mdb_primary), Arc::new(redis_a));
     let node_b = NodeServerState::with_stores(false, Arc::new(mdb_node_b), Arc::new(redis_b));
 
-    let ts = 1_700_000_500_000u64;
+    let ts = echo_server::store::current_unix_ms();
     let tok_hash = hash_session_token(b"multi-node-session");
     let boot = make_bootstrap("erin@cluster.echo", b"erin-pass", "dev-erin-1", ts)?;
 
@@ -741,6 +758,7 @@ async fn multi_instance_mariadb_redis_pubsub_and_redis_down_fallback() -> TestRe
                 revocation_cert: b"rev-erin-1".to_vec(),
                 revoked_at: ts + 3000,
             },
+            session_token: Some(b"multi-node-session".to_vec()),
         },
         &node_a,
     )
@@ -873,7 +891,7 @@ async fn live_tcp_v2_1_rpc_account_prekey_session_revocation() -> TestResult {
         Ok(serde_json::from_slice(&frame.payload)?)
     }
 
-    let ts = 1_700_000_700_000u64;
+    let ts = echo_server::store::current_unix_ms();
     let tok = hash_session_token(b"tcp-live-token");
     let boot = make_bootstrap("grace@tcp.echo", b"grace-pass", "dev-grace-1", ts)?;
 
@@ -917,7 +935,7 @@ async fn live_tcp_v2_1_rpc_account_prekey_session_revocation() -> TestResult {
         acct_info,
         NodeRpcResponse::AccountInfo {
             account: Some(_),
-            opaque_record: Some(_),
+            opaque_record: None,
             ..
         }
     ));
@@ -959,7 +977,8 @@ async fn live_tcp_v2_1_rpc_account_prekey_session_revocation() -> TestResult {
                     uid: "grace@tcp.echo".to_owned(),
                     revocation_cert: b"rev-grace-1".to_vec(),
                     revoked_at: ts + 2000,
-                }
+                },
+                session_token: Some(b"tcp-live-token".to_vec()),
             }
         )
         .await?,
@@ -1008,7 +1027,7 @@ pow_difficulty_bits = 12
     let sqlite = SqliteStore::open_in_memory()?;
     let mdb = MariaDbStore::connect(MariaDbConfig::new(MariaDbStoreConfig::default())?)?;
     let stores: [&dyn ServerStore; 2] = [&sqlite, &mdb];
-    let ts = 1_700_000_800_000u64;
+    let ts = echo_server::store::current_unix_ms();
     for store in stores {
         store.register_account_bootstrap(make_bootstrap(
             "Alice@127.0.0.1:7443",
@@ -1191,6 +1210,8 @@ pow_difficulty_bits = 12
             NodeRpcRequest::VerifyLoginPow {
                 uid: "Alice@127.0.0.1:7443".to_owned(),
                 pow_solution: None,
+                device_id: None,
+                session_token_hash: None,
             },
             &state_on,
         )
@@ -1205,6 +1226,8 @@ pow_difficulty_bits = 12
                     challenge_id: [9u8; 16],
                     nonce: 42,
                 }),
+                device_id: None,
+                session_token_hash: None,
             },
             &state_on,
         )
@@ -1230,6 +1253,8 @@ pow_difficulty_bits = 12
             NodeRpcRequest::VerifyLoginPow {
                 uid: "Alice@127.0.0.1:7443".to_owned(),
                 pow_solution: login_sol,
+                device_id: None,
+                session_token_hash: None,
             },
             &state_on,
         )
@@ -1290,6 +1315,8 @@ pow_difficulty_bits = 12
             NodeRpcRequest::VerifyLoginPow {
                 uid: "Bob@node.echo".to_owned(),
                 pow_solution: None,
+                device_id: None,
+                session_token_hash: None,
             },
             &state_off,
         )
@@ -1299,6 +1326,163 @@ pow_difficulty_bits = 12
             pow_bits: None,
         }
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wp12b_mailbox_ownership_clock_floor_and_expiry_purge() -> TestResult {
+    let auth_off = AuthStoreConfig {
+        email_verification: false,
+        email_dedup: EmailDedupMode::Off,
+        registration_pow: "off".to_owned(),
+        login_pow: "off".to_owned(),
+        pow_difficulty_bits: 0,
+        registration_pow_bits: None,
+        login_pow_bits: None,
+    };
+    let store: Arc<dyn ServerStore> = Arc::new(SqliteStore::open_in_memory()?);
+    let hot: Arc<dyn HotStore> = Arc::new(MemoryHotStore::new());
+    let state = NodeServerState::with_stores_and_auth(false, Arc::clone(&store), hot, auth_off);
+
+    let now = echo_server::store::current_unix_ms();
+    let alice_tok = b"alice-session-token-secret".to_vec();
+    let mallory_tok = b"mallory-session-token-secret".to_vec();
+
+    dispatch_rpc(
+        NodeRpcRequest::AccountBootstrap {
+            req: Box::new(make_bootstrap("alice@node", b"pw1", "dev-a", now)?),
+            initial_session_token_hash: Some(hash_session_token(&alice_tok)),
+            session_expires_at: Some(now + 600_000),
+            pow_solution: None,
+        },
+        &state,
+    )
+    .await;
+    dispatch_rpc(
+        NodeRpcRequest::AccountBootstrap {
+            req: Box::new(make_bootstrap("mallory@node", b"pw2", "dev-m", now)?),
+            initial_session_token_hash: Some(hash_session_token(&mallory_tok)),
+            session_expires_at: Some(now + 600_000),
+            pow_solution: None,
+        },
+        &state,
+    )
+    .await;
+
+    let alice_q = echo_server::server::compute_mailbox_queue_id("alice@node");
+    let cap = [0xA1u8; 32];
+
+    // 1. Mallory CANNOT authorize capabilities, fetch, or ACK Alice's mailbox queue!
+    assert!(matches!(
+        dispatch_rpc(
+            NodeRpcRequest::MailboxAuthorize {
+                queue_id: alice_q.clone(),
+                capability_token: cap,
+                session_token: Some(mallory_tok.clone()),
+            },
+            &state,
+        )
+        .await,
+        NodeRpcResponse::Error { .. }
+    ));
+
+    assert_eq!(
+        dispatch_rpc(
+            NodeRpcRequest::MailboxAuthorize {
+                queue_id: alice_q.clone(),
+                capability_token: cap,
+                session_token: Some(alice_tok.clone()),
+            },
+            &state,
+        )
+        .await,
+        NodeRpcResponse::Ok
+    );
+    assert!(matches!(
+        dispatch_rpc(
+            NodeRpcRequest::MailboxDeliver {
+                queue_id: alice_q.clone(),
+                capability_token: cap,
+                outer_ciphertext: b"secret-msg".to_vec(),
+            },
+            &state,
+        )
+        .await,
+        NodeRpcResponse::Delivered { mailbox_seq: 1 }
+    ));
+
+    assert!(matches!(
+        dispatch_rpc(
+            NodeRpcRequest::MailboxFetch {
+                queue_id: alice_q.clone(),
+                after_seq: 0,
+                session_token: None,
+            },
+            &state,
+        )
+        .await,
+        NodeRpcResponse::Error { .. }
+    ));
+    assert!(matches!(
+        dispatch_rpc(
+            NodeRpcRequest::MailboxBatchAck {
+                queue_id: alice_q.clone(),
+                up_to_seq: 1,
+                session_token: Some(mallory_tok.clone()),
+            },
+            &state,
+        )
+        .await,
+        NodeRpcResponse::Error { .. }
+    ));
+
+    // 2. Mallory CANNOT revoke Alice's device!
+    assert!(matches!(
+        dispatch_rpc(
+            NodeRpcRequest::RevokeDevice {
+                revocation: DeviceRevocationRecord {
+                    device_id: "dev-a".to_owned(),
+                    uid: "alice@node".to_owned(),
+                    revocation_cert: b"forged".to_vec(),
+                    revoked_at: now,
+                },
+                session_token: Some(mallory_tok),
+            },
+            &state,
+        )
+        .await,
+        NodeRpcResponse::Error { .. }
+    ));
+
+    // 3. Passing `now_ms: 0` CANNOT bypass an expired session token!
+    let expired_hash = hash_session_token(b"already-expired-tok");
+    store.store_session_token_hash(echo_server::store::SessionTokenRecord {
+        token_hash: expired_hash,
+        device_id: "dev-a".to_owned(),
+        expires_at: now.saturating_sub(1_000),
+    })?;
+    assert_eq!(
+        dispatch_rpc(
+            NodeRpcRequest::VerifySessionToken {
+                token_hash: expired_hash,
+                now_ms: 0,
+            },
+            &state,
+        )
+        .await,
+        NodeRpcResponse::SessionValid {
+            valid: false,
+            device_id: None,
+        }
+    );
+
+    // 4. Expired envelopes are hidden from fetch and purged cleanly.
+    store.mailbox_deliver_idempotent(&alice_q, &cap, b"expired-msg".to_vec(), now.saturating_sub(1))?;
+    let fetched = store.mailbox_fetch_since(&alice_q, 0)?;
+    assert_eq!(fetched.len(), 1, "expired envelope must be filtered out");
+    let purged = store.purge_expired(now)?;
+    assert!(purged >= 2, "expected expired envelope + expired token purged");
 
     Ok(())
 }

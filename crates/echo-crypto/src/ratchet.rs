@@ -6,7 +6,7 @@
 //! Includes deterministic `O(1)` replay protection: every decrypted message key is burned
 //! (`Zeroize`) and recorded in a consumed-key set / sliding window.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,11 @@ use crate::policy::ResolvedSuite;
 
 /// Maximum skipped out-of-order message keys cached per session (anti-DoS cap).
 const MAX_SKIPPED_KEYS: usize = 256;
+
+/// Maximum consumed message identifiers retained for O(1) replay rejection (FIFO bounded).
+const MAX_CONSUMED_IDS: usize = 8192;
+
+type SkippedKeyId = ([u8; 32], u32, u32);
 
 /// Number of DH turns between PQ-KEM ratchet weaves.
 const PQ_RATCHET_INTERVAL: u32 = 4;
@@ -110,6 +115,7 @@ pub struct SpqrSession {
     skipped_keys: HashMap<([u8; 32], u32, u32), SecretBytes32>,
     /// Consumed message identifiers for deterministic `O(1)` replay rejection.
     consumed_ids: HashSet<([u8; 32], u32, u32)>,
+    consumed_order: VecDeque<([u8; 32], u32, u32)>,
 }
 
 impl fmt::Debug for SpqrSession {
@@ -161,11 +167,13 @@ impl SpqrSession {
         let dh_local_sk = X25519Secret::from(*dh_seed);
         let dh_local_pk = X25519Public::from(&dh_local_sk).to_bytes();
 
-        let dh_out = Zeroizing::new(
-            dh_local_sk
-                .diffie_hellman(&X25519Public::from(peer_bundle.ratchet_dh_pk))
-                .to_bytes(),
-        );
+        let dh_shared = dh_local_sk.diffie_hellman(&X25519Public::from(peer_bundle.ratchet_dh_pk));
+        if !dh_shared.was_contributory() {
+            return Err(CryptoError::InvalidArg(
+                "non-contributory peer ratchet DH public key".into(),
+            ));
+        }
+        let dh_out = Zeroizing::new(dh_shared.to_bytes());
         let (root_key, send_chain_key) = kdf_rk(&suite, &initial_root, &*dh_out)?;
         let local_pq_kem = hybrid_kem_keygen(suite.pq_kem)?;
 
@@ -186,6 +194,7 @@ impl SpqrSession {
             remote_pq_pk: Some(peer_bundle.signed_prekey_pk.clone()),
             skipped_keys: HashMap::new(),
             consumed_ids: HashSet::new(),
+            consumed_order: VecDeque::new(),
         };
 
         let first_packet = session.encrypt(first_plaintext, aad)?;
@@ -235,25 +244,30 @@ impl SpqrSession {
             remote_pq_pk: None,
             skipped_keys: HashMap::new(),
             consumed_ids: HashSet::new(),
+            consumed_order: VecDeque::new(),
         };
 
         let plaintext = session.decrypt(&init_msg.first_packet, aad)?;
         Ok((session, plaintext))
     }
 
-    /// Encrypts `plaintext` with the next one-time SPQR message key and binds `aad` + header metadata.
+    /// Encrypts `plaintext` with the next one-time SPQR message key and binds `aad` + full header metadata.
     pub fn encrypt(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<RatchetPacket, CryptoError> {
         // Perform PQ-KEM ratchet weave periodically when peer PQ public key is available.
         let mut pq_ct = None;
         if self.turns_since_pq >= PQ_RATCHET_INTERVAL {
             if let Some(peer_pq_pk) = self.remote_pq_pk.clone() {
+                let next_epoch = self
+                    .pq_epoch
+                    .checked_add(1)
+                    .ok_or_else(|| CryptoError::InvalidArg("SPQR pq_epoch overflow".into()))?;
                 let (ct, pq_ss) = hybrid_kem_encaps(&self.suite, &peer_pq_pk)?;
                 let (new_rk, new_ck) = kdf_rk(&self.suite, &self.root_key, pq_ss.as_bytes())?;
                 self.root_key = new_rk;
                 self.send_chain_key = Some(new_ck);
                 self.prev_send_len = self.send_index;
                 self.send_index = 0;
-                self.pq_epoch = self.pq_epoch.saturating_add(1);
+                self.pq_epoch = next_epoch;
                 self.turns_since_pq = 0;
                 pq_ct = Some(ct);
             }
@@ -263,14 +277,18 @@ impl SpqrSession {
             // Fresh DH ratchet step on sending turn.
             let mut dh_seed = Zeroizing::new([0u8; 32]);
             csprng_fill(&mut *dh_seed)?;
-            self.dh_local_sk = X25519Secret::from(*dh_seed);
-            self.dh_local_pk = X25519Public::from(&self.dh_local_sk).to_bytes();
-            let dh_out = Zeroizing::new(
-                self.dh_local_sk
-                    .diffie_hellman(&X25519Public::from(self.dh_remote_pk))
-                    .to_bytes(),
-            );
+            let new_dh_sk = X25519Secret::from(*dh_seed);
+            let new_dh_pk = X25519Public::from(&new_dh_sk).to_bytes();
+            let dh_shared = new_dh_sk.diffie_hellman(&X25519Public::from(self.dh_remote_pk));
+            if !dh_shared.was_contributory() {
+                return Err(CryptoError::InvalidArg(
+                    "non-contributory peer ratchet DH public key".into(),
+                ));
+            }
+            let dh_out = Zeroizing::new(dh_shared.to_bytes());
             let (new_rk, new_send_ck) = kdf_rk(&self.suite, &self.root_key, &*dh_out)?;
+            self.dh_local_sk = new_dh_sk;
+            self.dh_local_pk = new_dh_pk;
             self.root_key = new_rk;
             self.send_chain_key = Some(new_send_ck);
             self.prev_send_len = self.send_index;
@@ -280,13 +298,15 @@ impl SpqrSession {
 
         let ck = self
             .send_chain_key
-            .take()
+            .as_ref()
             .ok_or_else(|| CryptoError::InvalidArg("missing send chain key".into()))?;
-        let (next_ck, msg_key) = kdf_ck(&self.suite, &ck)?;
-        self.send_chain_key = Some(next_ck);
+        let (next_ck, msg_key) = kdf_ck(&self.suite, ck)?;
 
         let chain_index = self.send_index;
-        self.send_index = self.send_index.saturating_add(1);
+        let next_send_index = self
+            .send_index
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::InvalidArg("SPQR send_index overflow".into()))?;
 
         let next_pq_pk = if chain_index == 0 {
             Some(self.local_pq_kem.public.clone())
@@ -294,9 +314,19 @@ impl SpqrSession {
             None
         };
 
-        let full_aad = build_ratchet_aad(aad, &self.dh_local_pk, self.pq_epoch, chain_index);
+        let full_aad = build_ratchet_aad(
+            aad,
+            &self.dh_local_pk,
+            self.pq_epoch,
+            chain_index,
+            self.prev_send_len,
+            pq_ct.as_ref(),
+            next_pq_pk.as_ref(),
+        );
         let ciphertext = aead_seal(self.suite.aead, self.suite.kdf, &msg_key, &full_aad, plaintext)?;
         // `msg_key` is automatically zeroized on drop here!
+        self.send_chain_key = Some(next_ck);
+        self.send_index = next_send_index;
 
         Ok(RatchetPacket {
             dh_pub: self.dh_local_pk,
@@ -309,97 +339,192 @@ impl SpqrSession {
         })
     }
 
-    /// Decrypts `packet` using a one-time message key, immediately zeroizing the key and marking
-    /// `(dh_pub, pq_epoch, chain_index)` consumed so any replay is deterministically rejected.
+    fn record_consumed(&mut self, msg_id: ([u8; 32], u32, u32)) {
+        if self.consumed_ids.insert(msg_id) {
+            self.consumed_order.push_back(msg_id);
+            while self.consumed_order.len() > MAX_CONSUMED_IDS {
+                if let Some(old) = self.consumed_order.pop_front() {
+                    self.consumed_ids.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Decrypts `packet` using a one-time message key, committing state mutations STRICTLY AFTER
+    /// AEAD authentication succeeds so forged/corrupt packets can never corrupt session state.
     pub fn decrypt(&mut self, packet: &RatchetPacket, aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let msg_id = (packet.dh_pub, packet.pq_epoch, packet.chain_index);
         if self.consumed_ids.contains(&msg_id) {
             return Err(CryptoError::ReplayDetected);
         }
 
-        let full_aad = build_ratchet_aad(aad, &packet.dh_pub, packet.pq_epoch, packet.chain_index);
+        let full_aad = build_ratchet_aad(
+            aad,
+            &packet.dh_pub,
+            packet.pq_epoch,
+            packet.chain_index,
+            packet.prev_chain_len,
+            packet.pq_ct.as_ref(),
+            packet.next_pq_pk.as_ref(),
+        );
 
-        // 1. Check skipped out-of-order key cache first.
-        if let Some(skipped_key) = self.skipped_keys.remove(&msg_id) {
-            let pt = aead_open(self.suite.aead, self.suite.kdf, &skipped_key, &full_aad, &packet.ciphertext)?;
-            self.consumed_ids.insert(msg_id);
+        // 1. Check skipped out-of-order key cache first (DO NOT remove before AEAD succeeds).
+        if let Some(skipped_key) = self.skipped_keys.get(&msg_id) {
+            let pt = aead_open(
+                self.suite.aead,
+                self.suite.kdf,
+                skipped_key,
+                &full_aad,
+                &packet.ciphertext,
+            )?;
+            self.skipped_keys.remove(&msg_id);
+            self.record_consumed(msg_id);
             return Ok(pt);
         }
 
-        // 2. If peer advertised a fresh PQ-KEM public key, store it for our next PQ ratchet weave.
-        if let Some(ref peer_pq) = packet.next_pq_pk {
-            self.remote_pq_pk = Some(peer_pq.clone());
+        // Compute candidate state purely on copies so any verification failure leaves `self` intact.
+        let mut cand_root = self.root_key.clone();
+        let mut cand_dh_remote = self.dh_remote_pk;
+        let mut cand_recv_ck = self.recv_chain_key.clone();
+        let mut cand_send_ck = self.send_chain_key.clone();
+        let mut cand_recv_index = self.recv_index;
+        let mut cand_pq_epoch = self.pq_epoch;
+        let mut cand_skipped: Vec<(SkippedKeyId, SecretBytes32)> = Vec::new();
+        let mut rotated_pq = false;
+
+        // 2. Advance DH ratchet on candidate state if peer rotated `dh_pub`.
+        if packet.dh_pub != cand_dh_remote {
+            collect_skipped_keys(
+                &self.suite,
+                cand_dh_remote,
+                cand_pq_epoch,
+                &mut cand_recv_ck,
+                &mut cand_recv_index,
+                packet.prev_chain_len,
+                self.skipped_keys.len(),
+                &mut cand_skipped,
+            )?;
+            cand_dh_remote = packet.dh_pub;
+            let dh_shared = self
+                .dh_local_sk
+                .diffie_hellman(&X25519Public::from(cand_dh_remote));
+            if !dh_shared.was_contributory() {
+                return Err(CryptoError::VerifyFailed(
+                    "non-contributory peer ratchet DH public key".into(),
+                ));
+            }
+            let dh_out = Zeroizing::new(dh_shared.to_bytes());
+            let (new_rk, new_recv_ck) = kdf_rk(&self.suite, &cand_root, &*dh_out)?;
+            cand_root = new_rk;
+            cand_recv_ck = Some(new_recv_ck);
+            cand_recv_index = 0;
+            cand_send_ck = None;
         }
 
-        // 3. Advance DH ratchet if peer rotated `dh_pub`.
-        if packet.dh_pub != self.dh_remote_pk {
-            self.skip_message_keys(packet.prev_chain_len)?;
-            self.dh_remote_pk = packet.dh_pub;
-            let dh_out = Zeroizing::new(
-                self.dh_local_sk
-                    .diffie_hellman(&X25519Public::from(self.dh_remote_pk))
-                    .to_bytes(),
-            );
-            let (new_rk, new_recv_ck) = kdf_rk(&self.suite, &self.root_key, &*dh_out)?;
-            self.root_key = new_rk;
-            self.recv_chain_key = Some(new_recv_ck);
-            self.recv_index = 0;
-            // Invalidate send chain so next outbound message triggers our DH turn.
-            self.send_chain_key = None;
-        }
-
-        // 4. Advance PQ-KEM ratchet if packet carries a PQ ciphertext.
+        // 3. Advance PQ-KEM ratchet on candidate state if packet carries a PQ ciphertext.
         if let Some(ref pq_ct) = packet.pq_ct {
+            collect_skipped_keys(
+                &self.suite,
+                cand_dh_remote,
+                cand_pq_epoch,
+                &mut cand_recv_ck,
+                &mut cand_recv_index,
+                packet.prev_chain_len,
+                self.skipped_keys.len(),
+                &mut cand_skipped,
+            )?;
             let pq_ss = hybrid_kem_decaps(&self.suite, &self.local_pq_kem, pq_ct)?;
-            let (new_rk, new_recv_ck) = kdf_rk(&self.suite, &self.root_key, pq_ss.as_bytes())?;
-            self.root_key = new_rk;
-            self.recv_chain_key = Some(new_recv_ck);
-            self.recv_index = 0;
-            self.pq_epoch = packet.pq_epoch;
-            self.local_pq_kem = hybrid_kem_keygen(self.suite.pq_kem)?;
+            let (new_rk, new_recv_ck) = kdf_rk(&self.suite, &cand_root, pq_ss.as_bytes())?;
+            cand_root = new_rk;
+            cand_recv_ck = Some(new_recv_ck);
+            cand_recv_index = 0;
+            cand_pq_epoch = packet.pq_epoch;
+            rotated_pq = true;
         }
 
-        // 5. Skip intermediate keys if messages arrived out-of-order.
-        if packet.chain_index < self.recv_index {
+        // 4. Skip intermediate keys if messages arrived out-of-order.
+        if packet.chain_index < cand_recv_index {
             return Err(CryptoError::ReplayDetected);
         }
-        self.skip_message_keys(packet.chain_index)?;
+        collect_skipped_keys(
+            &self.suite,
+            cand_dh_remote,
+            cand_pq_epoch,
+            &mut cand_recv_ck,
+            &mut cand_recv_index,
+            packet.chain_index,
+            self.skipped_keys.len(),
+            &mut cand_skipped,
+        )?;
 
-        let ck = self
-            .recv_chain_key
+        let ck = cand_recv_ck
             .take()
             .ok_or_else(|| CryptoError::VerifyFailed("missing receive chain key".into()))?;
         let (next_ck, msg_key) = kdf_ck(&self.suite, &ck)?;
-        self.recv_chain_key = Some(next_ck);
-        self.recv_index = self.recv_index.saturating_add(1);
+        let next_recv_index = cand_recv_index
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::InvalidArg("SPQR recv_index overflow".into()))?;
 
-        let plaintext = aead_open(self.suite.aead, self.suite.kdf, &msg_key, &full_aad, &packet.ciphertext)?;
-        // `msg_key` is zeroized on drop and marked consumed!
-        self.consumed_ids.insert(msg_id);
+        // 5. Authenticate & decrypt BEFORE committing any candidate state mutation!
+        let plaintext = aead_open(
+            self.suite.aead,
+            self.suite.kdf,
+            &msg_key,
+            &full_aad,
+            &packet.ciphertext,
+        )?;
+
+        // 6. Commit authenticated state transition atomically.
+        if rotated_pq {
+            self.local_pq_kem = hybrid_kem_keygen(self.suite.pq_kem)?;
+        }
+        if let Some(ref peer_pq) = packet.next_pq_pk {
+            self.remote_pq_pk = Some(peer_pq.clone());
+        }
+        self.root_key = cand_root;
+        self.dh_remote_pk = cand_dh_remote;
+        self.recv_chain_key = Some(next_ck);
+        self.send_chain_key = cand_send_ck;
+        self.recv_index = next_recv_index;
+        self.pq_epoch = cand_pq_epoch;
+        for (k, v) in cand_skipped {
+            self.skipped_keys.insert(k, v);
+        }
+        self.record_consumed(msg_id);
         Ok(plaintext)
     }
+}
 
-    fn skip_message_keys(&mut self, until_index: u32) -> Result<(), CryptoError> {
-        if self.recv_chain_key.is_none() || until_index <= self.recv_index {
-            return Ok(());
-        }
-        let delta = (until_index - self.recv_index) as usize;
-        if self.skipped_keys.len() + delta > MAX_SKIPPED_KEYS {
-            return Err(CryptoError::InvalidArg("too many skipped ratchet keys".into()));
-        }
-        while self.recv_index < until_index {
-            let ck = self
-                .recv_chain_key
-                .take()
-                .ok_or_else(|| CryptoError::VerifyFailed("missing receive chain key".into()))?;
-            let (next_ck, mk) = kdf_ck(&self.suite, &ck)?;
-            self.recv_chain_key = Some(next_ck);
-            self.skipped_keys
-                .insert((self.dh_remote_pk, self.pq_epoch, self.recv_index), mk);
-            self.recv_index = self.recv_index.saturating_add(1);
-        }
-        Ok(())
+#[allow(clippy::too_many_arguments)]
+fn collect_skipped_keys(
+    suite: &ResolvedSuite,
+    dh_remote: [u8; 32],
+    pq_epoch: u32,
+    recv_chain_key: &mut Option<SecretBytes32>,
+    recv_index: &mut u32,
+    until_index: u32,
+    existing_skipped: usize,
+    out_skipped: &mut Vec<(SkippedKeyId, SecretBytes32)>,
+) -> Result<(), CryptoError> {
+    if recv_chain_key.is_none() || until_index <= *recv_index {
+        return Ok(());
     }
+    let delta = (until_index - *recv_index) as usize;
+    if existing_skipped + out_skipped.len() + delta > MAX_SKIPPED_KEYS {
+        return Err(CryptoError::InvalidArg("too many skipped ratchet keys".into()));
+    }
+    while *recv_index < until_index {
+        let ck = recv_chain_key
+            .take()
+            .ok_or_else(|| CryptoError::VerifyFailed("missing receive chain key".into()))?;
+        let (next_ck, mk) = kdf_ck(suite, &ck)?;
+        *recv_chain_key = Some(next_ck);
+        out_skipped.push(((dh_remote, pq_epoch, *recv_index), mk));
+        *recv_index = recv_index
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::InvalidArg("SPQR recv_index overflow".into()))?;
+    }
+    Ok(())
 }
 
 fn kdf_rk(
@@ -440,11 +565,44 @@ fn kdf_ck(
     Ok((SecretBytes32(next_ck), SecretBytes32(msg_key)))
 }
 
-fn build_ratchet_aad(aad: &[u8], dh_pub: &[u8; 32], pq_epoch: u32, chain_index: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(aad.len() + 40);
-    out.extend_from_slice(dh_pub);
-    out.extend_from_slice(&pq_epoch.to_be_bytes());
-    out.extend_from_slice(&chain_index.to_be_bytes());
-    out.extend_from_slice(aad);
-    out
+fn build_ratchet_aad(
+    aad: &[u8],
+    dh_pub: &[u8; 32],
+    pq_epoch: u32,
+    chain_index: u32,
+    prev_chain_len: u32,
+    pq_ct: Option<&HybridKemCiphertext>,
+    next_pq_pk: Option<&HybridKemPublicKey>,
+) -> Vec<u8> {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ECHO-v2.2-SPQR-AAD");
+    h.update(dh_pub);
+    h.update(&pq_epoch.to_be_bytes());
+    h.update(&chain_index.to_be_bytes());
+    h.update(&prev_chain_len.to_be_bytes());
+    match pq_ct {
+        Some(ct) => {
+            h.update(&[1u8]);
+            h.update(&ct.classical_ct);
+            h.update(&(ct.pq_ct.len() as u32).to_be_bytes());
+            h.update(&ct.pq_ct);
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    match next_pq_pk {
+        Some(pk) => {
+            h.update(&[1u8]);
+            h.update(&pk.classical_pk);
+            h.update(&(pk.pq_pk.len() as u32).to_be_bytes());
+            h.update(&pk.pq_pk);
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    h.update(&(aad.len() as u32).to_be_bytes());
+    h.update(aad);
+    h.finalize().as_bytes().to_vec()
 }

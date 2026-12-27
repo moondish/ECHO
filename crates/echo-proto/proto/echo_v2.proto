@@ -3,14 +3,14 @@ syntax = "proto3";
 package echo.v2;
 
 // ============================================================================
-// 1. Cryptographic Policy & Hybrid PQC Suite Negotiation
+// 1. Cryptographic Policy & Four-Dimensional Multi-Select Negotiation
 // ============================================================================
 
 enum CryptoPreset {
   CRYPTO_PRESET_UNSPECIFIED = 0;
   CRYPTO_PRESET_ECHO_BALANCED = 1;       // X25519+ML-KEM-768, Ed25519+ML-DSA-65, XChaCha20-Poly1305, HKDF-BLAKE3
-  CRYPTO_PRESET_ECHO_FORTRESS = 2;       // X448+ML-KEM-1024, Ed448+ML-DSA-87, AES-256-GCM o XChaCha20-Poly1305, HKDF-SHA3-512
-  CRYPTO_PRESET_ECHO_HETEROGENEOUS = 3;  // X25519+HQC-192/McEliece, Ed25519+SLH-DSA-SHAKE-192f, Cascaded AEAD, SHAKE256
+  CRYPTO_PRESET_ECHO_FORTRESS = 2;       // X448/X25519+ML-KEM-1024, Ed448/Ed25519+ML-DSA-87, Cascaded AEAD, HKDF-SHA3-512
+  CRYPTO_PRESET_ECHO_HETEROGENEOUS = 3;  // Multi-family PQC + Cascaded AEAD + Chained KDF
   CRYPTO_PRESET_ECHO_COMPACT = 4;        // X25519+ML-KEM-512, Ed25519+ML-DSA-44, ChaCha20-Poly1305, HKDF-BLAKE3
   CRYPTO_PRESET_CUSTOM_MIX = 99;
 }
@@ -31,8 +31,178 @@ message CryptoSuitePolicy {
   bytes policy_hash = 4; // 32-byte BLAKE3 digest of canonical policy spec
 }
 
+// v2.1+ Four-Dimensional Multi-Select Policy (`1..=4` algorithms per dimension)
+message MultiSelectCryptoPolicy {
+  repeated uint32 kem_algs = 1;  // Ascending unique KEM wire IDs (0x0101..0x0501)
+  repeated uint32 sig_algs = 2;  // Ascending unique SIG wire IDs (0x1101..0x1303)
+  repeated uint32 aead_algs = 3; // Ordered unique AEAD wire IDs (0x2101..0x2105; index 0 = innermost)
+  repeated uint32 kdf_algs = 4;  // Ordered unique KDF wire IDs (0x3101..0x3103; chained in order)
+}
+
+message AlgSignatureEntry {
+  uint32 alg_id = 1;
+  bytes signature = 2;
+}
+
+message MultiSignature {
+  bytes policy_hash = 1;
+  repeated AlgSignatureEntry entries = 2; // ALL-MUST-PASS m-of-m signatures
+}
+
+message MultiHello {
+  MultiSelectCryptoPolicy preferred_policy = 1;
+  repeated uint32 supported_kems = 2;
+  repeated uint32 supported_sigs = 3;
+  repeated uint32 supported_aeads = 4;
+  repeated uint32 supported_kdfs = 5;
+  bool require_pqc_floor = 6;
+}
+
+message ComponentKeyEntry {
+  uint32 alg_id = 1;
+  uint32 key_id = 2;
+  bytes pubkey = 3;
+}
+
+message MultiHelloAck {
+  MultiSelectCryptoPolicy locked_policy = 1;
+  bytes policy_hash = 2;
+  repeated ComponentKeyEntry component_pubkeys = 3;
+  MultiSignature signature = 4;
+}
+
 // ============================================================================
-// 2. Identity, Device Certificate & Revocation
+// 2. Adaptive Overlay Routing Control & Onion Routed Frames (v2.1+)
+// ============================================================================
+
+message NeighborHello {
+  string sender_device_id = 1;
+  uint32 capability_score = 2;
+  uint32 rtt_ms = 3;
+  uint32 loss_ppm = 4;
+  uint64 timestamp_ms = 5;
+  bytes auth_tag = 6;
+}
+
+message RouteUpdateEntry {
+  string dest_id = 1;
+  uint32 seqno = 2;
+  uint32 metric = 3;
+  string router_id = 4;
+}
+
+message RouteUpdate {
+  string sender_device_id = 1;
+  repeated RouteUpdateEntry entries = 2;
+  bytes signature = 3;
+}
+
+message RouteRequest {
+  string sender_device_id = 1;
+  string target_dest_id = 2;
+  uint32 hop_limit = 3;
+  bytes signature = 4;
+}
+
+message RouteReply {
+  string sender_device_id = 1;
+  RouteUpdateEntry entry = 2;
+  bytes signature = 3;
+}
+
+message SeqnoRequest {
+  string sender_device_id = 1;
+  string dest_id = 2;
+  uint32 min_seqno = 3;
+  uint32 hop_limit = 4;
+  bytes signature = 5;
+}
+
+message TreeAdvert {
+  string group_id = 1;
+  string sender_device_id = 2;
+  string root_device_id = 3;
+  uint32 root_score = 4;
+  uint32 cost_to_root = 5;
+  uint64 tree_epoch = 6;
+  bytes signature = 7;
+}
+
+message TreeJoin {
+  string group_id = 1;
+  string child_device_id = 2;
+  string parent_device_id = 3;
+  uint64 tree_epoch = 4;
+  bytes signature = 5;
+}
+
+message TreeLeave {
+  string group_id = 1;
+  string child_device_id = 2;
+  string parent_device_id = 3;
+  bytes signature = 4;
+}
+
+message ClusterElect {
+  string cluster_id = 1;
+  string candidate_device_id = 2;
+  uint32 capability_score = 3;
+  uint64 term = 4;
+  bytes signature = 5;
+}
+
+message RelayRefuse {
+  bytes circuit_id = 1;
+  string reason = 2;
+  bytes mac = 3;
+}
+
+message RouteWithdraw {
+  string sender_device_id = 1;
+  uint64 drain_ms = 2;
+  bytes signature = 3;
+}
+
+message PunchRequest {
+  string target_device_id = 1;
+  bytes encrypted_candidates = 2;
+  bytes mac = 3;
+}
+
+message PunchReply {
+  string responder_device_id = 1;
+  bytes encrypted_candidates = 2;
+  uint32 sync_countdown_ms = 3;
+  bytes mac = 4;
+}
+
+message RouteControlMessage {
+  oneof body {
+    NeighborHello neighbor_hello = 1;
+    RouteUpdate route_update = 2;
+    RouteRequest route_request = 3;
+    RouteReply route_reply = 4;
+    SeqnoRequest seqno_request = 5;
+    TreeAdvert tree_advert = 6;
+    TreeJoin tree_join = 7;
+    TreeLeave tree_leave = 8;
+    ClusterElect cluster_elect = 9;
+    RelayRefuse relay_refuse = 10;
+    RouteWithdraw withdraw = 11;
+    PunchRequest punch_request = 12;
+    PunchReply punch_reply = 13;
+  }
+}
+
+message RoutedEnvelope {
+  bytes circuit_id = 1;
+  uint32 hop_limit = 2;
+  uint32 priority = 3;
+  bytes layer = 4;
+}
+
+// ============================================================================
+// 3. Identity, Device Certificate & Revocation
 // ============================================================================
 
 message HybridSignature {
@@ -62,12 +232,12 @@ message DeviceRevocationCert {
 }
 
 // ============================================================================
-// 3. Sealed-Sender Offline Mailbox & Delivery Capability
+// 4. Sealed-Sender Offline Mailbox & Delivery Capability
 // ============================================================================
 
 message SealedEnvelope {
   bytes queue_id = 1;             // Recipient sub-queue identifier
-  bytes delivery_capability = 2;  // Blinded HMAC/capability token proving sender authorization
+  bytes delivery_capability = 2;  // Blinded capability token proving sender authorization
   bytes envelope_id = 3;          // BLAKE3("ECHO-v2-ENV" || queue_id || outer_ciphertext)
   bytes outer_ciphertext = 4;     // E2EE payload (PQXDH / SPQR / PQ-MLS)
   uint64 client_timestamp_ms = 5;
@@ -79,7 +249,7 @@ message MailboxBatchAck {
 }
 
 // ============================================================================
-// 4. Inner E2EE Chat Payload & Tombstones
+// 5. Inner E2EE Chat Payload & Tombstones
 // ============================================================================
 
 enum MessageKind {
@@ -107,7 +277,7 @@ message InnerMessagePayload {
 }
 
 // ============================================================================
-// 5. Wire Envelope Wrapper (Inside EchoFrameV2 Payload)
+// 6. Wire Envelope Wrapper (Inside EchoFrameV2 Payload)
 // ============================================================================
 
 message WireEnvelope {
@@ -122,5 +292,9 @@ message WireEnvelope {
     bytes gossip_frame = 15;
     bytes file_chunk_frame = 16;
     bytes call_signal = 17;
+    RouteControlMessage route_control = 18;
+    RoutedEnvelope routed_envelope = 19;
+    MultiHello multi_hello = 20;
+    MultiHelloAck multi_hello_ack = 21;
   }
 }

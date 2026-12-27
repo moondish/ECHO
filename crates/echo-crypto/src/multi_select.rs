@@ -20,9 +20,7 @@ use echo_proto::models::{
     MultiSelectCryptoPolicy as WireMultiSelectPolicy, MultiSignature as WireMultiSignature,
 };
 use echo_proto::{pad_256, unpad_256};
-use ed25519_dalek::{
-    Signature as EdSig, Signer as EdSigner, SigningKey, Verifier as EdVerifier, VerifyingKey,
-};
+use ed25519_dalek::{Signature as EdSig, Signer as EdSigner, SigningKey, VerifyingKey};
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips203::{ml_kem_1024, ml_kem_512, ml_kem_768};
 use fips204::traits::{SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier};
@@ -1051,10 +1049,13 @@ fn component_kem_encaps_raw(
             csprng_fill(&mut *eph_seed)?;
             let eph_sk = X25519Secret::from(*eph_seed);
             let ct = X25519Public::from(&eph_sk).to_bytes().to_vec();
-            let ss = eph_sk
-                .diffie_hellman(&X25519Public::from(peer_arr))
-                .to_bytes()
-                .to_vec();
+            let shared = eph_sk.diffie_hellman(&X25519Public::from(peer_arr));
+            if !shared.was_contributory() {
+                return Err(CryptoError::InvalidArg(
+                    "non-contributory X25519 public key".into(),
+                ));
+            }
+            let ss = shared.to_bytes().to_vec();
             (ct, Zeroizing::new(ss))
         }
         KemAlg::MlKem512 => {
@@ -1117,32 +1118,36 @@ fn component_kem_decaps_raw(
     }
     match kp.public.alg {
         KemAlg::X25519 => {
-            let sk_arr: [u8; 32] = kp
-                .secret
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt X25519 sk".into()))?;
+            let sk_arr = Zeroizing::new(
+                <[u8; 32]>::try_from(kp.secret.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt X25519 sk".into()))?,
+            );
             let ct_arr: [u8; 32] = ct
                 .ct
                 .as_slice()
                 .try_into()
                 .map_err(|_| CryptoError::InvalidArg("invalid X25519 ct len".into()))?;
-            let sk = X25519Secret::from(sk_arr);
-            let ss = sk.diffie_hellman(&X25519Public::from(ct_arr)).to_bytes().to_vec();
+            let sk = X25519Secret::from(*sk_arr);
+            let shared = sk.diffie_hellman(&X25519Public::from(ct_arr));
+            if !shared.was_contributory() {
+                return Err(CryptoError::VerifyFailed(
+                    "non-contributory X25519 ciphertext".into(),
+                ));
+            }
+            let ss = shared.to_bytes().to_vec();
             Ok(Zeroizing::new(ss))
         }
         KemAlg::MlKem512 => {
-            let dk_arr: [u8; ml_kem_512::DK_LEN] = kp
-                .secret
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-512 dk".into()))?;
+            let dk_arr = Zeroizing::new(
+                <[u8; ml_kem_512::DK_LEN]>::try_from(kp.secret.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-512 dk".into()))?,
+            );
             let ct_arr: [u8; ml_kem_512::CT_LEN] = ct
                 .ct
                 .as_slice()
                 .try_into()
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-512 ct len".into()))?;
-            let dk = ml_kem_512::DecapsKey::try_from_bytes(dk_arr)
+            let dk = ml_kem_512::DecapsKey::try_from_bytes(*dk_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-512 dk".into()))?;
             let ct_obj = ml_kem_512::CipherText::try_from_bytes(ct_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-512 ct".into()))?;
@@ -1152,17 +1157,16 @@ fn component_kem_decaps_raw(
             Ok(Zeroizing::new(ss.into_bytes().to_vec()))
         }
         KemAlg::MlKem768 => {
-            let dk_arr: [u8; ml_kem_768::DK_LEN] = kp
-                .secret
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-768 dk".into()))?;
+            let dk_arr = Zeroizing::new(
+                <[u8; ml_kem_768::DK_LEN]>::try_from(kp.secret.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-768 dk".into()))?,
+            );
             let ct_arr: [u8; ml_kem_768::CT_LEN] = ct
                 .ct
                 .as_slice()
                 .try_into()
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-768 ct len".into()))?;
-            let dk = ml_kem_768::DecapsKey::try_from_bytes(dk_arr)
+            let dk = ml_kem_768::DecapsKey::try_from_bytes(*dk_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-768 dk".into()))?;
             let ct_obj = ml_kem_768::CipherText::try_from_bytes(ct_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-768 ct".into()))?;
@@ -1172,17 +1176,16 @@ fn component_kem_decaps_raw(
             Ok(Zeroizing::new(ss.into_bytes().to_vec()))
         }
         KemAlg::MlKem1024 => {
-            let dk_arr: [u8; ml_kem_1024::DK_LEN] = kp
-                .secret
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-1024 dk".into()))?;
+            let dk_arr = Zeroizing::new(
+                <[u8; ml_kem_1024::DK_LEN]>::try_from(kp.secret.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-1024 dk".into()))?,
+            );
             let ct_arr: [u8; ml_kem_1024::CT_LEN] = ct
                 .ct
                 .as_slice()
                 .try_into()
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-1024 ct len".into()))?;
-            let dk = ml_kem_1024::DecapsKey::try_from_bytes(dk_arr)
+            let dk = ml_kem_1024::DecapsKey::try_from_bytes(*dk_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-1024 dk".into()))?;
             let ct_obj = ml_kem_1024::CipherText::try_from_bytes(ct_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-1024 ct".into()))?;
@@ -1411,45 +1414,41 @@ pub fn multi_sig_sign(
         })?;
         let sig_bytes = match alg {
             SigAlg::Ed25519 => {
-                let seed: [u8; 32] = kp
-                    .secret
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| CryptoError::InvalidArg("corrupt Ed25519 sk".into()))?;
+                let seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(kp.secret.as_slice())
+                        .map_err(|_| CryptoError::InvalidArg("corrupt Ed25519 sk".into()))?,
+                );
                 let sk = SigningKey::from_bytes(&seed);
                 sk.sign(&transcript).to_bytes().to_vec()
             }
             SigAlg::MlDsa44 => {
-                let arr: [u8; ml_dsa_44::SK_LEN] = kp
-                    .secret
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-44 sk".into()))?;
-                let sk = ml_dsa_44::PrivateKey::try_from_bytes(arr)
+                let arr = Zeroizing::new(
+                    <[u8; ml_dsa_44::SK_LEN]>::try_from(kp.secret.as_slice())
+                        .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-44 sk".into()))?,
+                );
+                let sk = ml_dsa_44::PrivateKey::try_from_bytes(*arr)
                     .map_err(|_| CryptoError::InvalidArg("invalid ML-DSA-44 sk".into()))?;
                 sk.try_sign(&transcript, b"ECHO-v2.1")
                     .map_err(|_| CryptoError::VerifyFailed("ML-DSA-44 sign failed".into()))?
                     .to_vec()
             }
             SigAlg::MlDsa65 => {
-                let arr: [u8; ml_dsa_65::SK_LEN] = kp
-                    .secret
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-65 sk".into()))?;
-                let sk = ml_dsa_65::PrivateKey::try_from_bytes(arr)
+                let arr = Zeroizing::new(
+                    <[u8; ml_dsa_65::SK_LEN]>::try_from(kp.secret.as_slice())
+                        .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-65 sk".into()))?,
+                );
+                let sk = ml_dsa_65::PrivateKey::try_from_bytes(*arr)
                     .map_err(|_| CryptoError::InvalidArg("invalid ML-DSA-65 sk".into()))?;
                 sk.try_sign(&transcript, b"ECHO-v2.1")
                     .map_err(|_| CryptoError::VerifyFailed("ML-DSA-65 sign failed".into()))?
                     .to_vec()
             }
             SigAlg::MlDsa87 => {
-                let arr: [u8; ml_dsa_87::SK_LEN] = kp
-                    .secret
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-87 sk".into()))?;
-                let sk = ml_dsa_87::PrivateKey::try_from_bytes(arr)
+                let arr = Zeroizing::new(
+                    <[u8; ml_dsa_87::SK_LEN]>::try_from(kp.secret.as_slice())
+                        .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-87 sk".into()))?,
+                );
+                let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr)
                     .map_err(|_| CryptoError::InvalidArg("invalid ML-DSA-87 sk".into()))?;
                 sk.try_sign(&transcript, b"ECHO-v2.1")
                     .map_err(|_| CryptoError::VerifyFailed("ML-DSA-87 sign failed".into()))?
@@ -1538,7 +1537,8 @@ pub fn multi_sig_verify(
                     .map_err(|_| CryptoError::VerifyFailed("invalid Ed25519 sig len".into()))?;
                 let vk = VerifyingKey::from_bytes(&pk_arr)
                     .map_err(|_| CryptoError::InvalidArg("invalid Ed25519 pk".into()))?;
-                vk.verify(&transcript, &EdSig::from_bytes(&sig_arr)).is_ok()
+                vk.verify_strict(&transcript, &EdSig::from_bytes(&sig_arr))
+                    .is_ok()
             }
             SigAlg::MlDsa44 => {
                 let pk_arr: [u8; ml_dsa_44::PK_LEN] = pk
@@ -1695,6 +1695,11 @@ impl MultiSelectRatchetSession {
         &self.policy
     }
 
+    /// Extracts local ratchet keypairs on handshake rollback (used when initial packet AEAD fails).
+    pub(crate) fn into_local_ratchet_kps(self) -> BTreeMap<KemAlg, ComponentKemKeypair> {
+        self.local_ratchet_kps
+    }
+
     /// Encrypts `plaintext`, optionally interleaving the next KEM algorithm in `policy.kem_algs`
     /// every 4 messages (amortizing large PQC ciphertexts across turns per PLAN §4.4).
     pub fn encrypt(
@@ -1710,6 +1715,10 @@ impl MultiSelectRatchetSession {
             let alg = self.policy.kem_algs[self.pqc_rotation_cursor % self.policy.kem_algs.len()];
             self.pqc_rotation_cursor = self.pqc_rotation_cursor.wrapping_add(1);
             if let Some(peer_pk) = self.peer_ratchet_pks.get(&alg).cloned() {
+                let next_epoch = self
+                    .epoch
+                    .checked_add(1)
+                    .ok_or_else(|| CryptoError::InvalidArg("ratchet epoch overflow".into()))?;
                 let (ct, ss) = component_kem_encaps_raw(&peer_pk)?;
                 let mut ikm = Zeroizing::new(Vec::with_capacity(32 + ss.len()));
                 ikm.extend_from_slice(self.root_key.as_bytes());
@@ -1721,18 +1730,19 @@ impl MultiSelectRatchetSession {
                     &ikm,
                     &ct.ct,
                 )?;
-                self.send_chain_key = kdf_chain_derive_32(
+                let new_send_chain = kdf_chain_derive_32(
                     &self.policy.kdf_algs,
                     b"ECHO-v2.1-RATCHET-CHAIN",
                     new_root.as_bytes(),
                     &self.policy.policy_hash,
                 )?;
+                let fresh_kp = component_kem_keygen(alg)?;
+                self.send_chain_key = new_send_chain;
                 self.root_key = new_root;
-                self.epoch = self.epoch.saturating_add(1);
+                self.epoch = next_epoch;
                 self.send_msg_num = 0;
 
                 // Advertise fresh local keypair for this rotated algorithm
-                let fresh_kp = component_kem_keygen(alg)?;
                 next_ratchet_pk = Some(fresh_kp.public.clone());
                 self.local_ratchet_kps.insert(alg, fresh_kp);
                 ratchet_kem_ct = Some(ct);
@@ -1740,13 +1750,23 @@ impl MultiSelectRatchetSession {
         }
 
         let msg_num = self.send_msg_num;
+        let next_send_num = self
+            .send_msg_num
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::InvalidArg("ratchet send_msg_num overflow".into()))?;
         let (msg_key, next_chain) = self.advance_chain(&self.send_chain_key, msg_num)?;
-        self.send_chain_key = next_chain;
-        self.send_msg_num = self.send_msg_num.saturating_add(1);
-
-        let full_aad = self.build_packet_aad(aad_context, self.epoch, msg_num);
+        let full_aad = self.build_packet_aad(
+            aad_context,
+            self.epoch,
+            msg_num,
+            ratchet_kem_ct.as_ref(),
+            next_ratchet_pk.as_ref(),
+        );
         let ciphertext = cascaded_aead_seal(&self.policy, &msg_key, &full_aad, plaintext)?;
         drop(msg_key);
+
+        self.send_chain_key = next_chain;
+        self.send_msg_num = next_send_num;
 
         Ok(MultiSelectRatchetPacket {
             policy_hash: self.policy.policy_hash,
@@ -1759,7 +1779,7 @@ impl MultiSelectRatchetSession {
     }
 
     /// Decrypts a [`MultiSelectRatchetPacket`], enforcing `O(1)` replay rejection and applying any
-    /// interleaved KEM ratchet step.
+    /// interleaved KEM ratchet step strictly AFTER AEAD authentication succeeds.
     pub fn decrypt(
         &mut self,
         pkt: &MultiSelectRatchetPacket,
@@ -1802,7 +1822,13 @@ impl MultiSelectRatchetSession {
         }
 
         let (msg_key, next_recv_chain) = self.advance_chain(&candidate_recv_chain, pkt.msg_num)?;
-        let full_aad = self.build_packet_aad(aad_context, pkt.epoch, pkt.msg_num);
+        let full_aad = self.build_packet_aad(
+            aad_context,
+            pkt.epoch,
+            pkt.msg_num,
+            pkt.ratchet_kem_ct.as_ref(),
+            pkt.next_ratchet_pk.as_ref(),
+        );
         let plaintext = cascaded_aead_open(&self.policy, &msg_key, &full_aad, &pkt.ciphertext)?;
         drop(msg_key);
 
@@ -1810,6 +1836,10 @@ impl MultiSelectRatchetSession {
         self.root_key = candidate_root;
         self.recv_chain_key = next_recv_chain;
         self.epoch = pkt.epoch;
+        if self.consumed_keys.len() >= 8192 {
+            let keep_min_epoch = pkt.epoch.saturating_sub(2);
+            self.consumed_keys.retain(|(e, _)| *e >= keep_min_epoch);
+        }
         self.consumed_keys.insert((pkt.epoch, pkt.msg_num));
         if let Some(ref next_pk) = pkt.next_ratchet_pk {
             self.peer_ratchet_pks.insert(next_pk.alg, next_pk.clone());
@@ -1884,7 +1914,10 @@ impl MultiSelectRatchetSession {
             &next.policy_hash,
         )?;
         self.policy = next;
-        self.epoch = self.epoch.saturating_add(1);
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::InvalidArg("ratchet epoch overflow".into()))?;
         self.send_msg_num = 0;
         Ok(())
     }
@@ -1912,12 +1945,43 @@ impl MultiSelectRatchetSession {
         Ok((msg_key, next_chain))
     }
 
-    fn build_packet_aad(&self, aad_context: &[u8], epoch: u64, msg_num: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + 16 + aad_context.len());
-        out.extend_from_slice(&self.policy.policy_hash);
-        out.extend_from_slice(&epoch.to_be_bytes());
-        out.extend_from_slice(&msg_num.to_be_bytes());
-        out.extend_from_slice(aad_context);
-        out
+    fn build_packet_aad(
+        &self,
+        aad_context: &[u8],
+        epoch: u64,
+        msg_num: u64,
+        ratchet_kem_ct: Option<&ComponentKemCiphertext>,
+        next_ratchet_pk: Option<&ComponentKemPublicKey>,
+    ) -> Vec<u8> {
+        let mut h = blake3::Hasher::new();
+        h.update(b"ECHO-v2.2-MS-PKT-AAD");
+        h.update(&self.policy.policy_hash);
+        h.update(&epoch.to_be_bytes());
+        h.update(&msg_num.to_be_bytes());
+        match ratchet_kem_ct {
+            Some(ct) => {
+                h.update(&[1u8]);
+                h.update(&ct.alg.id().to_be_bytes());
+                h.update(&(ct.ct.len() as u32).to_be_bytes());
+                h.update(&ct.ct);
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        match next_ratchet_pk {
+            Some(pk) => {
+                h.update(&[1u8]);
+                h.update(&pk.alg.id().to_be_bytes());
+                h.update(&(pk.pk.len() as u32).to_be_bytes());
+                h.update(&pk.pk);
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        h.update(&(aad_context.len() as u32).to_be_bytes());
+        h.update(aad_context);
+        h.finalize().as_bytes().to_vec()
     }
 }

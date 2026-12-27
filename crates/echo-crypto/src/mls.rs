@@ -10,6 +10,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::aead::{aead_open, aead_seal, kdf_derive_32};
 use crate::combiner::{
@@ -136,18 +137,38 @@ impl PqMlsGroup {
         add_member: Option<MlsMemberLeaf>,
         remove_leaf: Option<u32>,
     ) -> Result<MlsEpochCommit, CryptoError> {
+        let local_member = self
+            .members
+            .get(&self.local_leaf)
+            .ok_or_else(|| CryptoError::VerifyFailed("local leaf missing from group".into()))?;
+        if local_member.sig_pk != committer_kp.public {
+            return Err(CryptoError::VerifyFailed(
+                "committer keypair does not match local leaf public key".into(),
+            ));
+        }
+
+        let mut next_members = self.members.clone();
         if let Some(m) = add_member {
-            self.members.insert(m.leaf_index, m);
+            next_members.insert(m.leaf_index, m);
         }
         if let Some(leaf) = remove_leaf {
-            self.members.remove(&leaf);
+            next_members.remove(&leaf);
         }
-        let mut updated_members: Vec<MlsMemberLeaf> = self.members.values().cloned().collect();
+        let mut updated_members: Vec<MlsMemberLeaf> = next_members.values().cloned().collect();
         updated_members.sort_by_key(|m| m.leaf_index);
 
-        let new_epoch = self.epoch.saturating_add(1);
+        let new_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::InvalidArg("MLS epoch overflow".into()))?;
         let commit_entropy = *csprng_bytes_32()?.as_bytes();
-        let transcript = commit_transcript(&self.group_id, new_epoch, &updated_members, &commit_entropy);
+        let transcript = commit_transcript(
+            &self.group_id,
+            new_epoch,
+            self.local_leaf,
+            &updated_members,
+            &commit_entropy,
+        );
         let committer_sig = hybrid_sig_sign(&self.suite, committer_kp, b"mls-commit", &transcript)?;
 
         // Rotate local epoch secret (fresh entropy isolates removed members).
@@ -158,10 +179,14 @@ impl PqMlsGroup {
             &self.epoch_secret,
             &commit_entropy,
         )?;
+        let new_membership_key =
+            derive_membership_key(&self.suite, &self.group_id, new_epoch, &new_secret)?;
+        self.members = next_members;
         self.epoch = new_epoch;
         self.epoch_secret = new_secret;
-        self.membership_key = derive_membership_key(&self.suite, &self.group_id, new_epoch, &self.epoch_secret)?;
+        self.membership_key = new_membership_key;
         self.send_generation = 0;
+        self.consumed.clear();
 
         Ok(MlsEpochCommit {
             group_id: self.group_id.clone(),
@@ -177,7 +202,11 @@ impl PqMlsGroup {
     ///
     /// Rejects if the local leaf was removed in this commit or if the committer's dual signature fails.
     pub fn apply_commit(&mut self, commit: &MlsEpochCommit) -> Result<(), CryptoError> {
-        if commit.group_id != self.group_id || commit.new_epoch != self.epoch.saturating_add(1) {
+        let expected_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::InvalidArg("MLS epoch overflow".into()))?;
+        if commit.group_id != self.group_id || commit.new_epoch != expected_epoch {
             return Err(CryptoError::InvalidArg("MLS commit group/epoch mismatch".into()));
         }
         let committer = self
@@ -187,6 +216,7 @@ impl PqMlsGroup {
         let transcript = commit_transcript(
             &commit.group_id,
             commit.new_epoch,
+            commit.committer_leaf,
             &commit.updated_members,
             &commit.commit_entropy,
         );
@@ -215,14 +245,17 @@ impl PqMlsGroup {
             &self.epoch_secret,
             &commit.commit_entropy,
         )?;
+        let new_membership_key =
+            derive_membership_key(&self.suite, &self.group_id, commit.new_epoch, &new_secret)?;
         self.members.clear();
         for m in &commit.updated_members {
             self.members.insert(m.leaf_index, m.clone());
         }
         self.epoch = commit.new_epoch;
         self.epoch_secret = new_secret;
-        self.membership_key = derive_membership_key(&self.suite, &self.group_id, self.epoch, &self.epoch_secret)?;
+        self.membership_key = new_membership_key;
         self.send_generation = 0;
+        self.consumed.clear();
         Ok(())
     }
 
@@ -233,7 +266,10 @@ impl PqMlsGroup {
         plaintext: &[u8],
     ) -> Result<MlsGroupMessage, CryptoError> {
         let generation = self.send_generation;
-        self.send_generation = self.send_generation.saturating_add(1);
+        let next_generation = self
+            .send_generation
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::InvalidArg("MLS send_generation overflow".into()))?;
 
         let leaf_key = derive_leaf_msg_key(
             &self.suite,
@@ -252,6 +288,7 @@ impl PqMlsGroup {
         let membership_tag = compute_membership_tag(&self.membership_key, aad.as_bytes(), &ciphertext);
         let sig_input = mls_sig_input(aad.as_bytes(), &ciphertext, &membership_tag);
         let sender_sig = hybrid_sig_sign(&self.suite, sender_kp, b"mls-msg", &sig_input)?;
+        self.send_generation = next_generation;
 
         Ok(MlsGroupMessage {
             group_id: self.group_id.clone(),
@@ -327,11 +364,11 @@ fn derive_next_epoch_secret(
     prev_secret: &SecretBytes32,
     commit_entropy: &[u8; 32],
 ) -> Result<SecretBytes32, CryptoError> {
-    let mut ikm = [0u8; 64];
+    let mut ikm = Zeroizing::new([0u8; 64]);
     ikm[..32].copy_from_slice(prev_secret.as_bytes());
     ikm[32..].copy_from_slice(commit_entropy);
     let info = format!("{group_id}|{new_epoch}");
-    kdf_derive_32(suite.kdf, "ECHO-v2-MLS-EPOCH", &ikm, info.as_bytes())
+    kdf_derive_32(suite.kdf, "ECHO-v2-MLS-EPOCH", &*ikm, info.as_bytes())
 }
 
 fn derive_leaf_msg_key(
@@ -365,18 +402,31 @@ fn mls_sig_input(aad: &[u8], ct: &[u8], tag: &[u8; 32]) -> Vec<u8> {
 fn commit_transcript(
     group_id: &str,
     new_epoch: u64,
+    committer_leaf: u32,
     members: &[MlsMemberLeaf],
     commit_entropy: &[u8; 32],
 ) -> Vec<u8> {
     let mut h = blake3::Hasher::new();
-    h.update(b"ECHO-v2-MLS-COMMIT");
+    h.update(b"ECHO-v2.2-MLS-COMMIT");
+    h.update(&(group_id.len() as u32).to_be_bytes());
     h.update(group_id.as_bytes());
     h.update(&new_epoch.to_be_bytes());
+    h.update(&committer_leaf.to_be_bytes());
     h.update(commit_entropy);
+    h.update(&(members.len() as u32).to_be_bytes());
     for m in members {
         h.update(&m.leaf_index.to_be_bytes());
+        h.update(&(m.account_id.len() as u32).to_be_bytes());
         h.update(m.account_id.as_bytes());
         h.update(&m.sig_pk.classical_pk);
+        let pq_tag: u8 = match m.sig_pk.pq_algo {
+            crate::policy::PqSig::MlDsa44 => 1,
+            crate::policy::PqSig::MlDsa65 => 2,
+            crate::policy::PqSig::MlDsa87 => 3,
+        };
+        h.update(&[pq_tag]);
+        h.update(&(m.sig_pk.pq_pk.len() as u32).to_be_bytes());
+        h.update(&m.sig_pk.pq_pk);
     }
     h.finalize().as_bytes().to_vec()
 }

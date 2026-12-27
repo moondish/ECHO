@@ -1239,3 +1239,153 @@ async fn delivery_read_receipts_multihop_group_relay_and_topology_graph_e2e() {
     assert!(join.is_ok());
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn wp12c_meta_encrypted_on_disk_and_unauthenticated_mailbox_rejected() {
+    let bind_addr: SocketAddr = "127.0.0.1:0"
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
+    let bound = bind_node_server(bind_addr, false).await;
+    assert!(bound.is_ok());
+    let Ok((server_addr, server_handle)) = bound else {
+        return;
+    };
+    let node_host = format!("127.0.0.1:{}", server_addr.port());
+    let alice_id = format!("AliceSec@{node_host}");
+    let bob_id = format!("BobSec@{node_host}");
+
+    let (Some(da), Some(db)) = (tempfile::tempdir().ok(), tempfile::tempdir().ok()) else {
+        server_handle.abort();
+        return;
+    };
+    let (pa, pb) = (da.path().to_path_buf(), db.path().to_path_buf());
+
+    let join = tokio::task::spawn_blocking(move || {
+        let (Ok(mut alice), Ok(mut bob)) = (ProductionEngine::open(&pa), ProductionEngine::open(&pb))
+        else {
+            return;
+        };
+        assert!(alice
+            .handle_json(
+                &serde_json::json!({
+                    "op": "register_account",
+                    "username": "AliceSec",
+                    "node_host": node_host,
+                    "password": "AliceStrongPass!2026"
+                })
+                .to_string()
+            )
+            .is_ok());
+        assert!(bob
+            .handle_json(
+                &serde_json::json!({
+                    "op": "register_account",
+                    "username": "BobSec",
+                    "node_host": node_host,
+                    "password": "BobStrongPass!2026"
+                })
+                .to_string()
+            )
+            .is_ok());
+
+        // 1. Unauthenticated direct MailboxFetch without session_token MUST be rejected by echo-server
+        let unauth_fetch = NodeRpcClient::call(
+            &node_host,
+            &WireNodeRpcRequest::MailboxFetch {
+                queue_id: echo_bridge::node_client::mailbox_queue_id(&bob_id),
+                after_seq: 0,
+                session_token: None,
+            },
+        );
+        assert!(
+            unauth_fetch.is_err(),
+            "unauthenticated MailboxFetch without session_token must fail"
+        );
+
+        // 2. Create conversation with sensitive title/draft/preview and verify meta.json on disk has ZERO plaintext leakage
+        let conv_raw = alice.handle_json(
+            &serde_json::json!({
+                "op": "create_conversation",
+                "account_id": alice_id,
+                "peer_id": bob_id,
+                "title": "TopSecretContactTitle9911",
+                "is_group": false
+            })
+            .to_string(),
+        );
+        assert!(conv_raw.is_ok());
+        let Ok(conv_raw) = conv_raw else { return };
+        let conv_val: serde_json::Value = serde_json::from_str(&conv_raw).unwrap_or_default();
+        let conv_id = conv_val["id"].as_str().unwrap_or("").to_owned();
+
+        assert!(alice
+            .handle_json(
+                &serde_json::json!({
+                    "op": "update_conversation_meta",
+                    "account_id": alice_id,
+                    "conversation_id": conv_id,
+                    "draft_text": "UnsentSecretDraft8822"
+                })
+                .to_string()
+            )
+            .is_ok());
+
+        // Inspect every meta.json file under pa/accounts/*
+        let accounts_dir = pa.join("accounts");
+        let entries: Vec<_> = std::fs::read_dir(&accounts_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let raw_meta = std::fs::read_to_string(entries[0].path().join("meta.json"))
+            .unwrap_or_default();
+        assert!(!raw_meta.is_empty());
+        assert!(
+            !raw_meta.contains("TopSecretContactTitle9911"),
+            "meta.json leaked conversation title in plaintext!"
+        );
+        assert!(
+            !raw_meta.contains("UnsentSecretDraft8822"),
+            "meta.json leaked unsent draft in plaintext!"
+        );
+        assert!(
+            !raw_meta.contains("BobSec@"),
+            "meta.json leaked peer_id in plaintext!"
+        );
+        assert!(
+            raw_meta.contains("sealed_conversations"),
+            "meta.json must persist sealed_conversations ciphertext"
+        );
+
+        // 3. Restart Alice, unlock via Argon2id + OPAQUE, and verify encrypted conversations & drafts round-trip!
+        drop(alice);
+        let Ok(mut alice2) = ProductionEngine::open(&pa) else {
+            return;
+        };
+        assert!(alice2
+            .handle_json(
+                &serde_json::json!({
+                    "op": "login_opaque",
+                    "account_id": alice_id,
+                    "password": "AliceStrongPass!2026"
+                })
+                .to_string()
+            )
+            .is_ok());
+        let convs_after_raw = alice2
+            .handle_json(
+                &serde_json::json!({
+                    "op": "list_conversations",
+                    "account_id": alice_id
+                })
+                .to_string(),
+            )
+            .unwrap_or_default();
+        assert!(convs_after_raw.contains("TopSecretContactTitle9911"));
+        assert!(convs_after_raw.contains("UnsentSecretDraft8822"));
+    })
+    .await;
+    assert!(join.is_ok());
+    server_handle.abort();
+}

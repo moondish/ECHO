@@ -1,6 +1,6 @@
 //! RSTP-inspired spanning tree broadcast fabric (`TreeFabric`) with capability-based root
 //! election, port state machine, fast `Alternate` failover, fanout cap with branch splitting,
-//! Bloom-filter Gossip repair, and virtual root mount/unmount (WP-9C, `PLAN.md` §7.4.5, `CPHelp.md` §5.5).
+//! Bloom-filter Gossip repair, and virtual root mount/unmount (WP-9C, `PLAN_v2.1.md` §7.4.5, `CPHelp.md` §5.5).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::NetError;
 use crate::route::RouteSecurityGuard;
 
-/// Default maximum direct children per tree trunk node (`PLAN.md` §7.4.5, `CPHelp.md` §5.5).
+/// Default maximum direct children per tree trunk node (`PLAN_v2.1.md` §7.4.5, `CPHelp.md` §5.5).
 pub const DEFAULT_TREE_FANOUT: usize = 16;
 
 /// Default recent message ID cache capacity for deduplication and Gossip Bloom digests.
@@ -77,7 +77,7 @@ pub struct TreeCapabilityInput {
     pub is_metered: bool,
 }
 
-/// Computes the `TreeFabric` capability score per `PLAN.md` §7.4.5 and `CPHelp.md` §5.5.
+/// Computes the `TreeFabric` capability score per `PLAN_v2.1.md` §7.4.5 and `CPHelp.md` §5.5.
 ///
 /// Battery-powered mobile devices and metered networks always score `0` (leaf-only).
 pub const fn compute_capability_score(input: &TreeCapabilityInput) -> u32 {
@@ -164,7 +164,7 @@ pub fn canonical_tree_leave_bytes(leave: &TreeLeave) -> Vec<u8> {
     buf
 }
 
-/// RSTP-inspired port state for each neighbor link in [`TreeFabric`] (`PLAN.md` §7.4.5).
+/// RSTP-inspired port state for each neighbor link in [`TreeFabric`] (`PLAN_v2.1.md` §7.4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TreePortState {
     /// Newly connected or failed link; does not forward broadcast messages.
@@ -202,7 +202,7 @@ impl Default for FanoutLimit {
     }
 }
 
-/// Virtual root status for pure-mobile groups lacking any eligible P2P trunk (`PLAN.md` §7.4.5).
+/// Virtual root status for pure-mobile groups lacking any eligible P2P trunk (`PLAN_v2.1.md` §7.4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum VirtualRootState {
     /// Normal P2P spanning tree mode.
@@ -306,7 +306,7 @@ impl MsgIdBloomFilter {
     }
 }
 
-/// RSTP-inspired spanning tree fabric for a group (`PLAN.md` §7.4.5, `CPHelp.md` §5.5).
+/// RSTP-inspired spanning tree fabric for a group (`PLAN_v2.1.md` §7.4.5, `CPHelp.md` §5.5).
 #[derive(Debug, Clone)]
 pub struct TreeFabric {
     group_id: String,
@@ -808,7 +808,7 @@ impl TreeFabric {
     }
 
     /// Evaluates whether a pure-mobile group must mount or unmount a home-node virtual root
-    /// (`PLAN.md` §7.4.5, `CPHelp.md` §5.5).
+    /// (`PLAN_v2.1.md` §7.4.5, `CPHelp.md` §5.5).
     ///
     /// Mounts virtual root when all group members have `capability_score == 0`, and automatically
     /// unmounts and hands root ownership back to the highest-scoring P2P candidate once one joins.

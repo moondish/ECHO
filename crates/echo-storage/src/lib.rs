@@ -60,9 +60,19 @@ mod tests {
             ];
             assert_eq!(vault.insert_messages_batch(batch).ok(), Some(2));
 
-            // 3. FTS5 local encrypted search
+            // 3. FTS5 local encrypted search (including punctuation queries that previously threw FTS5 syntax errors)
             let hits = vault.search_fts("quantum", 10).ok();
             assert_eq!(hits.as_ref().map(Vec::len), Some(2));
+            assert!(vault.search_fts("post-quantum", 10).is_ok());
+            assert!(vault.search_fts("alice@echo.example 12:30 \"quote\"", 10).is_ok());
+            assert_eq!(
+                vault
+                    .get_message_by_id("conv-alpha", "msg-002")
+                    .ok()
+                    .flatten()
+                    .map(|m| m.msg_id),
+                Some("msg-002".to_owned())
+            );
 
             // 4. Recall + tombstone anti-resurrection
             assert!(vault
@@ -112,8 +122,18 @@ mod tests {
         // Filename sanitization checks
         assert!(sanitize_received_filename("vacation_2026.png").is_ok());
         assert!(sanitize_received_filename("../etc/passwd").is_err());
+        assert!(sanitize_received_filename(".").is_err());
         assert!(sanitize_received_filename("CON.txt").is_err());
+        assert!(sanitize_received_filename("CON .txt").is_err());
+        assert!(sanitize_received_filename("file.txt:ads").is_err());
+        assert!(sanitize_received_filename("bad*name?.png").is_err());
+        assert!(sanitize_received_filename("zero\u{200B}width.pdf").is_err());
         assert!(sanitize_received_filename("invoice\u{202E}gpj.exe").is_err());
+
+        // Secure chunk GC deletion
+        assert_eq!(store.delete_chunk(&id).ok(), Some(true));
+        assert!(store.get_chunk(&id).is_err());
+        assert_eq!(store.delete_chunk(&id).ok(), Some(false));
     }
 
     #[test]

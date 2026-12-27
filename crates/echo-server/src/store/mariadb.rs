@@ -1,4 +1,4 @@
-//! High-load MariaDB InnoDB persistence backend & SQL dialect (WP-8B, `PLAN.md` §6.3–§6.4).
+//! High-load MariaDB InnoDB persistence backend & SQL dialect (WP-8B, `PLAN_v2.1.md` §6.3–§6.4).
 //!
 //! Provides:
 //! - [`MariaDbSqlDialect`]: canonical parameterized InnoDB SQL statements matching
@@ -28,7 +28,7 @@ use crate::store::{
 /// Embedded MariaDB 10.11+ / 11+ InnoDB migration script (`0001_init.sql`).
 pub const MARIADB_INIT_SQL: &str = include_str!("../../migrations/mariadb/0001_init.sql");
 
-/// Canonical MariaDB InnoDB SQL dialect statements used by the high-load tier (`PLAN.md` §6.4).
+/// Canonical MariaDB InnoDB SQL dialect statements used by the high-load tier (`PLAN_v2.1.md` §6.4).
 #[derive(Debug, Clone, Copy)]
 pub struct MariaDbSqlDialect;
 
@@ -124,7 +124,7 @@ VALUES (?, ?, ?, ?, ?)";
     }
 }
 
-/// Validated MariaDB connection & pool configuration (`PLAN.md` §6.7).
+/// Validated MariaDB connection & pool configuration (`PLAN_v2.1.md` §6.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MariaDbConfig {
     /// Underlying TOML configuration.
@@ -610,6 +610,42 @@ impl ServerStore for MariaDbStore {
             .collect())
     }
 
+    fn get_device_uid(&self, device_id: &str) -> Result<Option<String>, ServerError> {
+        let st = self
+            .state
+            .read()
+            .map_err(|_| ServerError::Storage("mariadb state read lock poisoned".into()))?;
+        if st.device_revocations.contains_key(device_id) {
+            return Ok(None);
+        }
+        Ok(st.devices.get(device_id).map(|d| d.uid.clone()))
+    }
+
+    fn purge_expired(&self, now_ms: u64) -> Result<usize, ServerError> {
+        let mut st = self
+            .state
+            .write()
+            .map_err(|_| ServerError::Storage("mariadb state write lock poisoned".into()))?;
+        let expired_envs: Vec<_> = st
+            .mailbox_envelopes
+            .iter()
+            .filter(|(_, env)| env.expire_at <= now_ms)
+            .map(|(k, env)| (k.clone(), env.envelope_id))
+            .collect();
+        let mut purged = expired_envs.len();
+        for (k, env_id) in expired_envs {
+            st.mailbox_envelopes.remove(&k);
+            st.mailbox_env_index.remove(&(k.0, env_id));
+        }
+        let before_toks = st.session_tokens.len();
+        st.session_tokens.retain(|_, tok| tok.expires_at > now_ms);
+        purged = purged.saturating_add(before_toks.saturating_sub(st.session_tokens.len()));
+        if purged > 0 {
+            self.flush_if_file_backed(&st)?;
+        }
+        Ok(purged)
+    }
+
     fn revoke_device(&self, revocation: DeviceRevocationRecord) -> Result<(), ServerError> {
         let mut st = self
             .state
@@ -768,6 +804,22 @@ impl ServerStore for MariaDbStore {
             .state
             .write()
             .map_err(|_| ServerError::Storage("mariadb state write lock poisoned".into()))?;
+        if let Some(existing) = st.mailbox_queues.get(queue_id) {
+            if !existing.uid.is_empty() && !uid.is_empty() && existing.uid != uid {
+                return Err(ServerError::Unauthorized(
+                    "mailbox queue belongs to a different account".into(),
+                ));
+            }
+        }
+        if st
+            .mailbox_capabilities
+            .get(queue_id)
+            .is_some_and(|c| !c.contains_key(&capability_hash) && c.len() >= 128)
+        {
+            return Err(ServerError::QuotaExceeded(
+                "mailbox capability limit (128) exceeded for queue".into(),
+            ));
+        }
         let entry = st
             .mailbox_queues
             .entry(queue_id.to_vec())
@@ -777,6 +829,9 @@ impl ServerStore for MariaDbStore {
                 next_seq: 1,
                 updated_at: now,
             });
+        if entry.uid.is_empty() && !uid.is_empty() {
+            entry.uid = uid.to_owned();
+        }
         entry.updated_at = now;
         st.mailbox_capabilities
             .entry(queue_id.to_vec())
@@ -842,13 +897,25 @@ impl ServerStore for MariaDbStore {
             return Ok(existing_seq);
         }
 
+        let now = current_unix_ms();
+        let active_count = st
+            .mailbox_envelopes
+            .iter()
+            .filter(|((qid, _), env)| qid.as_slice() == queue_id && env.expire_at > now)
+            .count();
+        if active_count >= 20_000 {
+            return Err(ServerError::QuotaExceeded(
+                "mailbox queue envelope quota (20000) exceeded".into(),
+            ));
+        }
+
         let queue = st
             .mailbox_queues
             .get_mut(queue_id)
             .ok_or_else(|| ServerError::Storage("mailbox queue missing".into()))?;
         let seq = queue.next_seq;
         queue.next_seq = seq.saturating_add(1);
-        queue.updated_at = current_unix_ms();
+        queue.updated_at = now;
 
         st.mailbox_env_index.insert(env_key, seq);
         st.mailbox_envelopes.insert(
@@ -872,6 +939,7 @@ impl ServerStore for MariaDbStore {
         after_seq: u64,
     ) -> Result<Vec<MailboxEnvelopeRecord>, ServerError> {
         let _ = self.next_read_endpoint();
+        let now = current_unix_ms();
         let st = self
             .state
             .read()
@@ -879,7 +947,9 @@ impl ServerStore for MariaDbStore {
         Ok(st
             .mailbox_envelopes
             .iter()
-            .filter(|((qid, seq), _)| qid.as_slice() == queue_id && *seq > after_seq)
+            .filter(|((qid, seq), env)| {
+                qid.as_slice() == queue_id && *seq > after_seq && env.expire_at > now
+            })
             .map(|(_, env)| env.clone())
             .collect())
     }

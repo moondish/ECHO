@@ -1,4 +1,4 @@
-//! Adaptive overlay topology policy (`TopologyPolicy`) and complete `PLAN.md` §7.4.3
+//! Adaptive overlay topology policy (`TopologyPolicy`) and complete `PLAN_v2.1.md` §7.4.3
 //! decision engine for unicast and group routing (WP-9A).
 
 use serde::{Deserialize, Serialize};
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::route::mesh::{DEFAULT_HOP_LIMIT, MAX_HOP_LIMIT, REALTIME_AV_MAX_HOPS};
 use crate::route::LinkBadge;
 
-/// Maximum group size eligible for 1-hop pairwise Full Mesh (`PLAN.md` §7.4.3).
+/// Maximum group size eligible for 1-hop pairwise Full Mesh (`PLAN_v2.1.md` §7.4.3).
 pub const FULL_MESH_MAX_DEVICES: usize = 8;
 
 /// Maximum gateway count for preferring a Tree inter-cluster backbone (`CPHelp.md` §5.6).
@@ -15,13 +15,13 @@ pub const TREE_BACKBONE_MAX_CLUSTERS: usize = 6;
 /// Default reduced neighbor degree for pure-mobile groups mounted on a virtual root.
 pub const VIRTUAL_ROOT_MOBILE_DEGREE: u8 = 2;
 
-/// Minimum hop count enforced when IP-Shield privacy mode is enabled (`PLAN.md` §7.4.3).
+/// Minimum hop count enforced when IP-Shield privacy mode is enabled (`PLAN_v2.1.md` §7.4.3).
 pub const IP_SHIELD_MIN_HOPS: u8 = 2;
 
-/// User-selectable or automatic overlay topology policy (`PLAN.md` §7.4.3, `CPHelp.md` §5.7).
+/// User-selectable or automatic overlay topology policy (`PLAN_v2.1.md` §7.4.3, `CPHelp.md` §5.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum TopologyPolicy {
-    /// Automatic selection driven by live network probes (`PLAN.md` §7.4.3).
+    /// Automatic selection driven by live network probes (`PLAN_v2.1.md` §7.4.3).
     #[default]
     Auto,
     /// Prefer direct connections only; fall back straight to home relay or offline mailbox
@@ -132,7 +132,7 @@ pub fn effective_max_hops(ctx: &UnicastRouteContext) -> u8 {
     }
 }
 
-/// Runs the complete `PLAN.md` §7.4.3 unicast routing decision engine.
+/// Runs the complete `PLAN_v2.1.md` §7.4.3 unicast routing decision engine.
 pub fn decide_unicast_route(ctx: UnicastRouteContext) -> UnicastRouteDecision {
     let max_hops = effective_max_hops(&ctx);
     let multipath = ctx.is_large_file_transfer && ctx.available_multipath_count >= 2;
@@ -221,7 +221,7 @@ pub fn decide_unicast_route(ctx: UnicastRouteContext) -> UnicastRouteDecision {
     }
 }
 
-/// Inputs required to evaluate a group broadcast overlay topology (`PLAN.md` §7.4.3).
+/// Inputs required to evaluate a group broadcast overlay topology (`PLAN_v2.1.md` §7.4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupRouteContext {
     /// Active topology policy.
@@ -294,7 +294,7 @@ impl GroupRouteDecision {
     }
 }
 
-/// Runs the complete `PLAN.md` §7.4.3 group topology decision engine.
+/// Runs the complete `PLAN_v2.1.md` §7.4.3 group topology decision engine.
 pub fn decide_group_topology(ctx: GroupRouteContext) -> GroupRouteDecision {
     match ctx.policy {
         TopologyPolicy::Tree => {

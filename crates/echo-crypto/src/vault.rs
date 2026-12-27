@@ -11,12 +11,64 @@ use crate::enclave::{csprng_fill, SecretBytes32};
 use crate::error::CryptoError;
 use crate::policy::{AeadMode, KdfMode};
 
-/// Production Argon2id parameters per `PLAN.md` §3.1: `m = 64 MiB, t = 3, p = 4`.
+/// Production Argon2id parameters per `PLAN_v2.1.md` §3.1: `m = 64 MiB, t = 3, p = 4`.
 pub const ARGON2_M_COST_KIB: u32 = 64 * 1024;
 /// Argon2id iteration count.
 pub const ARGON2_T_COST: u32 = 3;
 /// Argon2id parallelism lanes.
 pub const ARGON2_P_COST: u32 = 4;
+
+/// Minimum allowed Argon2id memory cost (4 MiB) to prevent trivial parameter downgrade.
+pub const ARGON2_MIN_M_COST_KIB: u32 = 4 * 1024;
+/// Maximum allowed Argon2id memory cost (512 MiB) to prevent untrusted backup OOM DoS.
+pub const ARGON2_MAX_M_COST_KIB: u32 = 512 * 1024;
+/// Minimum allowed Argon2id iterations.
+pub const ARGON2_MIN_T_COST: u32 = 1;
+/// Maximum allowed Argon2id iterations (CPU DoS cap).
+pub const ARGON2_MAX_T_COST: u32 = 16;
+/// Minimum allowed Argon2id parallelism lanes.
+pub const ARGON2_MIN_P_COST: u32 = 1;
+/// Maximum allowed Argon2id parallelism lanes.
+pub const ARGON2_MAX_P_COST: u32 = 16;
+
+fn validate_argon2_bounds(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Result<(), CryptoError> {
+    if !(ARGON2_MIN_M_COST_KIB..=ARGON2_MAX_M_COST_KIB).contains(&m_cost_kib) {
+        return Err(CryptoError::InvalidArg(format!(
+            "argon2 m_cost_kib {m_cost_kib} out of allowed range [{ARGON2_MIN_M_COST_KIB}, {ARGON2_MAX_M_COST_KIB}]"
+        )));
+    }
+    if !(ARGON2_MIN_T_COST..=ARGON2_MAX_T_COST).contains(&t_cost) {
+        return Err(CryptoError::InvalidArg(format!(
+            "argon2 t_cost {t_cost} out of allowed range [{ARGON2_MIN_T_COST}, {ARGON2_MAX_T_COST}]"
+        )));
+    }
+    if !(ARGON2_MIN_P_COST..=ARGON2_MAX_P_COST).contains(&p_cost) {
+        return Err(CryptoError::InvalidArg(format!(
+            "argon2 p_cost {p_cost} out of allowed range [{ARGON2_MIN_P_COST}, {ARGON2_MAX_P_COST}]"
+        )));
+    }
+    Ok(())
+}
+
+fn build_vault_aad_v3(
+    account_id: &str,
+    version: u32,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt: &[u8; 32],
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(64 + account_id.len());
+    aad.extend_from_slice(b"ECHO-v2.2-VAULT-BACKUP|");
+    aad.extend_from_slice(&version.to_be_bytes());
+    aad.extend_from_slice(&m_cost_kib.to_be_bytes());
+    aad.extend_from_slice(&t_cost.to_be_bytes());
+    aad.extend_from_slice(&p_cost.to_be_bytes());
+    aad.extend_from_slice(salt);
+    aad.extend_from_slice(&(account_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(account_id.as_bytes());
+    aad
+}
 
 /// Encrypted root key backup blob safe to store on an untrusted node server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +112,7 @@ pub fn derive_vault_master_key(
     t_cost: u32,
     p_cost: u32,
 ) -> Result<SecretBytes32, CryptoError> {
+    validate_argon2_bounds(m_cost_kib, t_cost, p_cost)?;
     let mnemonic_seed = mnemonic_to_seed(mnemonic_phrase, "")?;
     let mut combined_secret = Zeroizing::new(Vec::with_capacity(password.len() + 64 + 16));
     combined_secret.extend_from_slice(b"ECHO-v2-VAULT:");
@@ -73,6 +126,39 @@ pub fn derive_vault_master_key(
     let mut key = [0u8; 32];
     argon2
         .hash_password_into(&combined_secret, salt, &mut key)
+        .map_err(|e| CryptoError::VerifyFailed(format!("argon2id derivation failed: {e}")))?;
+    Ok(SecretBytes32(key))
+}
+
+/// Derives a 32-byte wrapping key from `(domain, account_id, password, salt)` using memory-hard Argon2id.
+///
+/// Used to seal local `vault_key`s and `.echobak` snapshots where no 24-word mnemonic is provided.
+pub fn derive_password_wrap_key_argon2id(
+    domain: &[u8],
+    account_id: &str,
+    password: &[u8],
+    salt: &[u8; 32],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<SecretBytes32, CryptoError> {
+    validate_argon2_bounds(m_cost_kib, t_cost, p_cost)?;
+    let mut combined = Zeroizing::new(Vec::with_capacity(
+        domain.len() + account_id.len() + password.len() + 4,
+    ));
+    combined.extend_from_slice(domain);
+    combined.push(b'|');
+    combined.extend_from_slice(account_id.as_bytes());
+    combined.push(0);
+    combined.extend_from_slice(password);
+
+    let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+        .map_err(|e| CryptoError::InvalidArg(format!("invalid argon2 params: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+
+    let mut key = [0u8; 32];
+    argon2
+        .hash_password_into(&combined, salt, &mut key)
         .map_err(|e| CryptoError::VerifyFailed(format!("argon2id derivation failed: {e}")))?;
     Ok(SecretBytes32(key))
 }
@@ -106,6 +192,7 @@ pub fn seal_vault_backup_with_params(
     t_cost: u32,
     p_cost: u32,
 ) -> Result<EncryptedVaultBackup, CryptoError> {
+    validate_argon2_bounds(m_cost_kib, t_cost, p_cost)?;
     let mut salt = [0u8; 32];
     csprng_fill(&mut salt)?;
     let master_key = derive_vault_master_key(
@@ -117,17 +204,18 @@ pub fn seal_vault_backup_with_params(
         p_cost,
     )?;
 
-    let aad = format!("ECHO-v2-VAULT-BACKUP|v2|{account_id}");
+    let version = 3u32;
+    let aad = build_vault_aad_v3(account_id, version, m_cost_kib, t_cost, p_cost, &salt);
     let ciphertext = aead_seal(
         AeadMode::CascadedAes256GcmXChaCha20,
         KdfMode::HkdfSha3_512,
         &master_key,
-        aad.as_bytes(),
+        &aad,
         root_key_material,
     )?;
 
     Ok(EncryptedVaultBackup {
-        version: 2,
+        version,
         m_cost_kib,
         t_cost,
         p_cost,
@@ -143,6 +231,13 @@ pub fn open_vault_backup(
     mnemonic_phrase: &str,
     backup: &EncryptedVaultBackup,
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    if backup.version != 2 && backup.version != 3 {
+        return Err(CryptoError::Unsupported(format!(
+            "unsupported vault backup version {}",
+            backup.version
+        )));
+    }
+    validate_argon2_bounds(backup.m_cost_kib, backup.t_cost, backup.p_cost)?;
     let master_key = derive_vault_master_key(
         password,
         mnemonic_phrase,
@@ -151,12 +246,23 @@ pub fn open_vault_backup(
         backup.t_cost,
         backup.p_cost,
     )?;
-    let aad = format!("ECHO-v2-VAULT-BACKUP|v2|{account_id}");
+    let aad = if backup.version == 3 {
+        build_vault_aad_v3(
+            account_id,
+            backup.version,
+            backup.m_cost_kib,
+            backup.t_cost,
+            backup.p_cost,
+            &backup.salt,
+        )
+    } else {
+        format!("ECHO-v2-VAULT-BACKUP|v2|{account_id}").into_bytes()
+    };
     let plaintext = aead_open(
         AeadMode::CascadedAes256GcmXChaCha20,
         KdfMode::HkdfSha3_512,
         &master_key,
-        aad.as_bytes(),
+        &aad,
         &backup.ciphertext,
     )?;
     Ok(Zeroizing::new(plaintext))

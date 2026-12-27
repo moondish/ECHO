@@ -483,14 +483,85 @@ mod tests {
             Some(NodeRpcResponse::Pong { ts_ms: 12345 })
         );
 
-        let q = b"live-queue-1".to_vec();
+        let now = echo_server::store::current_unix_ms();
+        let raw_tok = b"live-smoke-session-token-32bytes".to_vec();
+        let tok_hash = echo_server::store::hash_session_token(&raw_tok);
+        let uid = "smoke@localhost:7443".to_owned();
+        let pow_sol = match rpc(
+            &mut stream,
+            &NodeRpcRequest::RequestPowChallenge {
+                action: echo_server::pow::PowAction::Register,
+                uid: uid.clone(),
+            },
+        )
+        .await
+        {
+            Some(NodeRpcResponse::PowChallengeIssued(ch)) => {
+                echo_server::pow::solve_pow_challenge(&uid, &ch)
+            }
+            _ => None,
+        };
+        let boot_req = echo_server::store::AccountBootstrapRequest {
+            account: echo_server::store::AccountRecord {
+                uid: uid.clone(),
+                root_pubkey: vec![0x11; 32],
+                status: echo_server::store::AccountStatus::Active,
+                created_at: now,
+                updated_at: now,
+            },
+            opaque: echo_server::store::OpaqueRecordRow {
+                uid: uid.clone(),
+                registration_record: vec![0x22; 64],
+                opaque_suite_version: 1,
+                updated_at: now,
+            },
+            initial_device: echo_server::store::DeviceRecord {
+                device_id: "dev-smoke-1".to_owned(),
+                uid: uid.clone(),
+                certificate: vec![0x33; 32],
+                platform: "linux".to_owned(),
+                last_seen_at: now,
+                updated_at: now,
+            },
+            initial_prekeys: Vec::new(),
+            root_key_backup: None,
+        };
+        assert_eq!(
+            rpc(
+                &mut stream,
+                &NodeRpcRequest::AccountBootstrap {
+                    req: Box::new(boot_req),
+                    initial_session_token_hash: Some(tok_hash),
+                    session_expires_at: Some(now + 600_000),
+                    pow_solution: pow_sol,
+                }
+            )
+            .await,
+            Some(NodeRpcResponse::AccountBootstrapped { uid: uid.clone() })
+        );
+
+        let q = echo_server::server::compute_mailbox_queue_id(&uid);
         let cap = [0x77u8; 32];
+        // Unauthenticated MailboxAuthorize MUST be rejected
+        assert!(matches!(
+            rpc(
+                &mut stream,
+                &NodeRpcRequest::MailboxAuthorize {
+                    queue_id: q.clone(),
+                    capability_token: cap,
+                    session_token: None,
+                }
+            )
+            .await,
+            Some(NodeRpcResponse::Error { .. })
+        ));
         assert_eq!(
             rpc(
                 &mut stream,
                 &NodeRpcRequest::MailboxAuthorize {
                     queue_id: q.clone(),
                     capability_token: cap,
+                    session_token: Some(raw_tok.clone()),
                 }
             )
             .await,
@@ -526,6 +597,7 @@ mod tests {
                 &NodeRpcRequest::MailboxFetch {
                     queue_id: q.clone(),
                     after_seq: 0,
+                    session_token: Some(raw_tok.clone()),
                 }
             )
             .await,
@@ -539,6 +611,7 @@ mod tests {
                 &NodeRpcRequest::MailboxBatchAck {
                     queue_id: q.clone(),
                     up_to_seq: 1,
+                    session_token: Some(raw_tok),
                 }
             )
             .await,

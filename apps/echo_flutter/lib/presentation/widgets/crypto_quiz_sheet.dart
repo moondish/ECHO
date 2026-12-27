@@ -7,7 +7,7 @@ import '../../application/providers.dart';
 import '../../infrastructure/platform/platform_services.dart';
 import '../theme/echo_theme_tokens.dart';
 
-/// Four-Dimensional Multi-Select Cryptographic Quiz Sheet (`PLAN.md` §4.1 / `WP-7B`).
+/// Four-Dimensional Multi-Select Cryptographic Quiz Sheet (`PLAN_v2.1.md` §4.1 / `WP-7B`).
 ///
 /// Users freely check `1..=4` algorithms independently in KEM, SIG, AEAD (reorderable onion
 /// order), and KDF (reorderable chain order), with 4 shortcut templates, live cost & security
@@ -105,6 +105,9 @@ class _CryptoQuizSheetState extends ConsumerState<CryptoQuizSheet> {
     if (isDowngrade) {
       final confirmed = await EchoPlatformServices.requestPresenceConfirmation(
         s.t('crypto.downgradeConfirm'),
+        context: context,
+        confirmLabel: s.t('common.confirm'),
+        cancelLabel: s.t('common.cancel'),
       );
       if (!confirmed) return;
       approved = true;

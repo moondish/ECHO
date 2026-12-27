@@ -1,4 +1,4 @@
-# ECHO — ECHO Ciphers Hidden Ouroboros (v2.1)
+# ECHO — ECHO Ciphers : Hidden Ouroboros (v2.1)
 
 **ECHO** 是一款去中心化、抗量子、跨平台的端到端加密即时通讯软件，遵循 **GPL-3.0-or-later** 开源协议。
 
@@ -40,9 +40,13 @@ flowchart LR
 
 ## 文档导航
 
+> **📚 [文档总览（OVERVIEW）](./Documents/OVERVIEW.md)** — 全部文档的统一入口、按角色的阅读路径与版本关系，建议从这里开始。
+
 | 文档 | 适合谁 | 内容 |
 | :--- | :--- | :--- |
-| **[总体架构与实施计划](./Documents/PLAN.md)** | 所有人（从这里开始） | 架构导览与术语表、Flutter 客户端与液体玻璃设置、四维多选自由加密、账号与注册、服务端双档持久化、自适应组网、工作包 `WP-7 ~ WP-11` |
+| **[文档总览](./Documents/OVERVIEW.md)** | 所有人（从这里开始） | 文档清单、阅读路径、v2.1 / v2.2 版本关系与进度摘要 |
+| **[v2.1 总体架构与实施计划](./Documents/PLAN_v2.1.md)** | 所有人 / 架构评审 | v2.1 冻结基线：架构导览与术语表、Flutter 客户端与液体玻璃设置、四维多选自由加密、账号与注册、服务端双档持久化、自适应组网、工作包 `WP-7 ~ WP-11` |
+| **[v2.2 安全加固与新功能计划](./Documents/PLAN_v2.2.md)** | 核心开发者 / 安全审计 | v2.2 缺陷清零、真实协议与后端升级、S2S 联邦、多设备协同、真音视频与 Wasmtime 沙箱路线图（`WP-12 ~ WP-20`） |
 | **[开发手册与工程规范](./Documents/DEVELOPMENT.md)** | 开发者 / AI Agent | 环境搭建、目录与依赖、开发工作流、C-ABI 铁律、构建测试命令 |
 | **[部署与跨平台打包指南](./Documents/DEPLOYMENT.md)** | 运维 / 节点管理员 | SQLite 与 MariaDB + Redis 部署、迁移、公益引导节点、Flutter 三平台打包 |
 | **[通信协议与组网路由规范](./Documents/CPHelp.md)** | 网络 / 协议开发 | `EchoFrameV2`、四维多选加密组合器与分项握手、认证消息、打洞与心跳、Mesh / Tree / Hybrid 路由协议、离线信箱 |

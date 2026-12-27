@@ -1,6 +1,6 @@
 //! Babel-style loop-free distance-vector mesh router (`MeshRouter`), onion-routed
 //! `RoutedEnvelope` construction & peeling, multipath chunk scheduling, blackhole detection,
-//! and graceful `Withdraw` draining (WP-9B, `PLAN.md` §7.4.4, `CPHelp.md` §5.3–5.4).
+//! and graceful `Withdraw` draining (WP-9B, `PLAN_v2.1.md` §7.4.4, `CPHelp.md` §5.3–5.4).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,13 +15,13 @@ use subtle::ConstantTimeEq;
 use crate::error::NetError;
 use crate::route::{enforce_not_exit_node_target, RouteSecurityGuard};
 
-/// Default multi-hop `hop_limit` (`PLAN.md` §7.4.4, `CPHelp.md` §5.3).
+/// Default multi-hop `hop_limit` (`PLAN_v2.1.md` §7.4.4, `CPHelp.md` §5.3).
 pub const DEFAULT_HOP_LIMIT: u8 = 4;
 
-/// Hard maximum `hop_limit` permitted on the overlay (`PLAN.md` §7.4.4).
+/// Hard maximum `hop_limit` permitted on the overlay (`PLAN_v2.1.md` §7.4.4).
 pub const MAX_HOP_LIMIT: u8 = 8;
 
-/// Maximum `hop_limit` for real-time audio/video streams (`PLAN.md` §8, `CPHelp.md` §5.3).
+/// Maximum `hop_limit` for real-time audio/video streams (`PLAN_v2.1.md` §8, `CPHelp.md` §5.3).
 pub const REALTIME_AV_MAX_HOPS: u8 = 2;
 
 /// Sentinel infinite metric representing an unreachable or non-relayable link/route.
@@ -278,7 +278,7 @@ pub struct RouteUpdateOutcome {
     pub starvation_requests: Vec<SeqnoRequest>,
 }
 
-/// Babel-inspired loop-free distance-vector mesh router (`PLAN.md` §7.4.4, `CPHelp.md` §5.3).
+/// Babel-inspired loop-free distance-vector mesh router (`PLAN_v2.1.md` §7.4.4, `CPHelp.md` §5.3).
 #[derive(Debug, Clone)]
 pub struct MeshRouter {
     local_device_id: String,
@@ -703,7 +703,7 @@ impl MeshRouter {
     }
 
     /// Schedules a batch of file chunk IDs across `2..=3` disjoint next-hop paths to `dest_id`,
-    /// weighted inversely by path cost (`PLAN.md` §7.4.4, §8).
+    /// weighted inversely by path cost (`PLAN_v2.1.md` §7.4.4, §8).
     ///
     /// Falls back to a single path when only one healthy next-hop exists.
     pub fn schedule_multipath_chunks(
@@ -1079,10 +1079,16 @@ fn derive_onion_subkeys(hop_key: &[u8; 32], circuit_id: &[u8; CIRCUIT_ID_LEN]) -
     (enc_key, mac_key)
 }
 
-fn apply_blake3_stream(enc_key: &[u8; 32], circuit_id: &[u8; CIRCUIT_ID_LEN], buf: &mut [u8]) {
+fn apply_blake3_stream(
+    enc_key: &[u8; 32],
+    circuit_id: &[u8; CIRCUIT_ID_LEN],
+    packet_nonce: &[u8; 16],
+    buf: &mut [u8],
+) {
     let mut xof = blake3::Hasher::new_keyed(enc_key)
-        .update(b"ECHO-v2.1-ONION-STREAM")
+        .update(b"ECHO-v2.2-ONION-STREAM")
         .update(circuit_id)
+        .update(packet_nonce)
         .finalize_xof();
     let mut keystream = vec![0u8; buf.len()];
     xof.fill(&mut keystream);
@@ -1091,19 +1097,24 @@ fn apply_blake3_stream(enc_key: &[u8; 32], circuit_id: &[u8; CIRCUIT_ID_LEN], bu
     }
 }
 
-fn compute_onion_tag(
+fn compute_onion_tag_16(
     mac_key: &[u8; 32],
     circuit_id: &[u8; CIRCUIT_ID_LEN],
+    packet_nonce: &[u8; 16],
     priority: u32,
     ciphertext: &[u8],
-) -> [u8; ONION_TAG_LEN] {
+) -> [u8; 16] {
     let mut mac = blake3::Hasher::new_keyed(mac_key);
-    mac.update(b"ECHO-v2.1-ONION-TAG");
+    mac.update(b"ECHO-v2.2-ONION-TAG128");
     mac.update(circuit_id);
+    mac.update(packet_nonce);
     mac.update(&priority.to_be_bytes());
     mac.update(&(ciphertext.len() as u64).to_be_bytes());
     mac.update(ciphertext);
-    *mac.finalize().as_bytes()
+    let full = *mac.finalize().as_bytes();
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&full[..16]);
+    tag
 }
 
 fn seal_onion_layer(
@@ -1112,12 +1123,19 @@ fn seal_onion_layer(
     priority: u32,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, NetError> {
+    // 32-byte header = `packet_nonce[16] || mac_tag_128[16]` (preserves 32B header alignment
+    // while guaranteeing a fresh CSPRNG keystream per packet on the same circuit).
+    let mut packet_nonce = [0u8; 16];
+    getrandom::getrandom(&mut packet_nonce)
+        .map_err(|e| NetError::InvalidArg(format!("onion csprng failed: {e}")))?;
+
     let mut ciphertext = pad_256(plaintext)?;
     let (enc_key, mac_key) = derive_onion_subkeys(hop_key, circuit_id);
-    apply_blake3_stream(&enc_key, circuit_id, &mut ciphertext);
-    let tag = compute_onion_tag(&mac_key, circuit_id, priority, &ciphertext);
+    apply_blake3_stream(&enc_key, circuit_id, &packet_nonce, &mut ciphertext);
+    let tag = compute_onion_tag_16(&mac_key, circuit_id, &packet_nonce, priority, &ciphertext);
 
     let mut out = Vec::with_capacity(ONION_TAG_LEN + ciphertext.len());
+    out.extend_from_slice(&packet_nonce);
     out.extend_from_slice(&tag);
     out.extend_from_slice(&ciphertext);
     Ok(out)
@@ -1132,9 +1150,14 @@ fn open_onion_layer(
     if layer.len() < ONION_TAG_LEN + echo_proto::PADDING_BLOCK_SIZE {
         return Err(NetError::InvalidArg("onion layer shorter than minimum padded block".into()));
     }
-    let (presented_tag, ciphertext) = layer.split_at(ONION_TAG_LEN);
+    let (header, ciphertext) = layer.split_at(ONION_TAG_LEN);
+    let mut packet_nonce = [0u8; 16];
+    packet_nonce.copy_from_slice(&header[..16]);
+    let presented_tag = &header[16..32];
+
     let (enc_key, mac_key) = derive_onion_subkeys(hop_key, circuit_id);
-    let expected_tag = compute_onion_tag(&mac_key, circuit_id, priority, ciphertext);
+    let expected_tag =
+        compute_onion_tag_16(&mac_key, circuit_id, &packet_nonce, priority, ciphertext);
     if !bool::from(expected_tag.ct_eq(presented_tag)) {
         return Err(NetError::UntrustedRoute(
             "onion layer authentication tag verification failed".into(),
@@ -1142,7 +1165,7 @@ fn open_onion_layer(
     }
 
     let mut decrypted = ciphertext.to_vec();
-    apply_blake3_stream(&enc_key, circuit_id, &mut decrypted);
+    apply_blake3_stream(&enc_key, circuit_id, &packet_nonce, &mut decrypted);
     let unpadded = unpad_256(&decrypted)?;
     Ok(unpadded.to_vec())
 }

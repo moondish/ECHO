@@ -6,7 +6,7 @@
 
 use crate::error::ProtoError;
 
-/// Standard padding block granularity (256 bytes per `PLAN.md` §8.1).
+/// Standard padding block granularity (256 bytes per `PLAN_v2.1.md` §8.1).
 pub const PADDING_BLOCK_SIZE: usize = 256;
 
 /// ISO/IEC 7816-4 padding delimiter marker.

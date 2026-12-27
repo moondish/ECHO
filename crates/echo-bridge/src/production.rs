@@ -22,7 +22,7 @@ use echo_crypto::keypool::ComponentKeyPool;
 use echo_crypto::multi_select::{
     cascaded_aead_open, cascaded_aead_seal, kdf_chain_derive_32, multi_kem_encaps,
     multi_sig_verify, ComponentKemCiphertext, ComponentKemPublicKey, ComponentSigPublicKey,
-    KemAlg, MultiSelectPolicy, PolicyTemplate,
+    KemAlg, MultiSelectPolicy, PolicyTemplate, SigAlg,
 };
 use echo_crypto::opaque::{
     opaque_client_finish, opaque_client_start, opaque_register, opaque_server_challenge,
@@ -30,8 +30,8 @@ use echo_crypto::opaque::{
 };
 use echo_crypto::policy::{AeadMode, KdfMode};
 use echo_crypto::vault::{
-    generate_recovery_mnemonic_24, open_vault_backup, seal_vault_backup_with_params,
-    EncryptedVaultBackup,
+    derive_password_wrap_key_argon2id, generate_recovery_mnemonic_24, open_vault_backup,
+    seal_vault_backup_with_params, EncryptedVaultBackup,
 };
 use echo_net::policy::MobilePowerMeshPolicy;
 use echo_net::route::{
@@ -49,10 +49,11 @@ use zeroize::Zeroizing;
 
 use crate::api::{parse_policy_dto, validate_theme_json, BridgeError, BridgeMultiSelectPolicy};
 use crate::node_client::{
-    delivery_capability_token, mailbox_queue_id, normalize_node_endpoint, request_and_solve_pow,
-    split_federated_id, NodeRpcClient, WireAccountBootstrapRequest, WireAccountRecord,
-    WireAccountStatus, WireDeviceRecord, WireNodeRpcRequest, WireNodeRpcResponse,
-    WireOpaqueRecordRow, WirePowAction, WirePreKeyRecord, WireRootKeyBackupRow,
+    delivery_capability_token, hash_wire_session_token, mailbox_queue_id, normalize_node_endpoint,
+    request_and_solve_pow, split_federated_id, NodeRpcClient, WireAccountBootstrapRequest,
+    WireAccountRecord, WireAccountStatus, WireDeviceRecord, WireDeviceRevocationRecord,
+    WireNodeRpcRequest, WireNodeRpcResponse, WireOpaqueRecordRow, WirePowAction, WirePreKeyRecord,
+    WireRootKeyBackupRow,
 };
 
 // Hardened Argon2id parameters balanced for responsive interactive desktop/mobile login
@@ -857,6 +858,13 @@ struct PersistedAccountMeta {
     /// Whether this account has completed `AccountBootstrap` + `MailboxAuthorize` on its node.
     #[serde(default)]
     node_bootstrapped: bool,
+    /// Raw 32-byte node session token sealed under `vault_key` (`ECHO-v2.2-SESSION-TOKEN`).
+    #[serde(default)]
+    sealed_session_token: Vec<u8>,
+    /// Conversation list sealed under `vault_key` (`ECHO-v2.2-CONVERSATIONS`, zero plaintext metadata on disk).
+    #[serde(default)]
+    sealed_conversations: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     conversations: Vec<PersistedConversationMeta>,
     devices: Vec<DeviceViewDto>,
 }
@@ -1013,10 +1021,12 @@ struct PendingChunkAssembly {
 }
 
 /// Wire E2EE sealed envelope delivered via `echo-server` `MailboxDeliver`.
-/// Encoded in compact binary (`ECE1`) to avoid JSON byte-array bloat for PQC keys/ciphertexts.
+/// Encoded in compact binary (`ECE2`, backward-compatible with `ECE1`) to avoid JSON byte-array
+/// bloat for PQC keys/ciphertexts. `ECE2` cryptographically binds `policy` into the outer AEAD AAD.
 /// The server sees ONLY this opaque ciphertext structure (zero plaintext, zero sender UID).
 #[derive(Debug, Clone)]
 struct WireSealedEnvelope {
+    version: u8,
     policy: BridgeMultiSelectPolicy,
     kem_ciphertexts: Vec<ComponentKemCiphertext>,
     aad_nonce: [u8; 16],
@@ -1024,11 +1034,17 @@ struct WireSealedEnvelope {
 }
 
 impl WireSealedEnvelope {
-    const MAGIC: &'static [u8; 4] = b"ECE1";
+    const MAGIC_V1: &'static [u8; 4] = b"ECE1";
+    const MAGIC_V2: &'static [u8; 4] = b"ECE2";
 
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(2048 + self.aead_ciphertext.len());
-        out.extend_from_slice(Self::MAGIC);
+        let magic = if self.version >= 2 {
+            Self::MAGIC_V2
+        } else {
+            Self::MAGIC_V1
+        };
+        out.extend_from_slice(magic);
         write_u32_vec(&mut out, &self.policy.kem_algs);
         write_u32_vec(&mut out, &self.policy.sig_algs);
         write_u32_vec(&mut out, &self.policy.aead_algs);
@@ -1044,9 +1060,14 @@ impl WireSealedEnvelope {
     }
 
     fn decode(mut input: &[u8]) -> Result<Self, BridgeError> {
-        if input.len() < 4 || &input[..4] != Self::MAGIC {
+        if input.len() < 4 {
             return Err(BridgeError::InvalidArg("invalid sealed envelope magic".into()));
         }
+        let version = match &input[..4] {
+            b"ECE2" => 2u8,
+            b"ECE1" => 1u8,
+            _ => return Err(BridgeError::InvalidArg("invalid sealed envelope magic".into())),
+        };
         input = &input[4..];
         let kem_algs = read_u32_vec(&mut input)?;
         let sig_algs = read_u32_vec(&mut input)?;
@@ -1072,6 +1093,7 @@ impl WireSealedEnvelope {
         input = &input[16..];
         let aead_ciphertext = read_bytes(&mut input)?;
         Ok(Self {
+            version,
             policy: BridgeMultiSelectPolicy {
                 kem_algs,
                 sig_algs,
@@ -1085,10 +1107,11 @@ impl WireSealedEnvelope {
     }
 }
 
-/// Inner decrypted payload authenticated by `m-of-m` `MultiSignature` (compact binary `ECI3`,
-/// backward-compatible with `ECI2` and `ECI1`).
+/// Inner decrypted payload authenticated by `m-of-m` `MultiSignature` (compact binary `ECI4`
+/// signing ALL fields & extensions, backward-compatible with `ECI3`, `ECI2`, and `ECI1`).
 #[derive(Debug, Clone)]
 struct InnerMessagePayload {
+    wire_version: u8,
     msg_id: String,
     sender_uid: String,
     sender_name: String,
@@ -1109,12 +1132,12 @@ struct InnerMessagePayload {
 }
 
 impl InnerMessagePayload {
-    const MAGIC_V3: &'static [u8; 4] = b"ECI3";
+    const MAGIC_V4: &'static [u8; 4] = b"ECI4";
 
     fn encode(&self) -> Vec<u8> {
         let extra_cap = self.attachment_bytes.as_ref().map_or(0, Vec::len);
         let mut out = Vec::with_capacity(4096 + self.body.len() + extra_cap);
-        out.extend_from_slice(Self::MAGIC_V3);
+        out.extend_from_slice(Self::MAGIC_V4);
         write_str(&mut out, &self.msg_id);
         write_str(&mut out, &self.sender_uid);
         write_str(&mut out, &self.sender_name);
@@ -1146,7 +1169,7 @@ impl InnerMessagePayload {
             }
             None => out.push(0),
         }
-        // ECI3 extension: structured E2EE control / rich feature metadata JSON
+        // ECI3+ extension: structured E2EE control / rich feature metadata JSON
         write_opt_str(&mut out, self.ext_json.as_deref());
         out
     }
@@ -1156,6 +1179,7 @@ impl InnerMessagePayload {
             return Err(BridgeError::InvalidArg("invalid inner payload magic".into()));
         }
         let version = match &input[..4] {
+            b"ECI4" => 4u8,
             b"ECI3" => 3u8,
             b"ECI2" => 2u8,
             b"ECI1" => 1u8,
@@ -1182,7 +1206,7 @@ impl InnerMessagePayload {
         let mut sender_sig_pks = Vec::with_capacity(pk_count);
         for _ in 0..pk_count {
             let alg_id = read_u32(&mut input)?;
-            let alg = echo_crypto::multi_select::SigAlg::from_id(alg_id)
+            let alg = SigAlg::from_id(alg_id)
                 .ok_or_else(|| BridgeError::InvalidArg(format!("unknown SIG alg {alg_id}")))?;
             let pk = read_bytes(&mut input)?;
             sender_sig_pks.push(ComponentSigPublicKey { alg, pk });
@@ -1236,6 +1260,7 @@ impl InnerMessagePayload {
         };
 
         Ok(Self {
+            wire_version: version,
             msg_id,
             sender_uid,
             sender_name,
@@ -1344,6 +1369,8 @@ struct UnlockedAccount {
     keypool: ComponentKeyPool,
     vault_dir: PathBuf,
     vault_key: SecretBytes32,
+    session_token: Zeroizing<[u8; 32]>,
+    peer_sig_cache: HashMap<String, Vec<ComponentSigPublicKey>>,
     msg_meta: HashMap<String, StoredMessageMeta>,
     typing_until_ms: HashMap<String, i64>,
     pending_chunks: HashMap<String, PendingChunkAssembly>,
@@ -1555,7 +1582,7 @@ impl ProductionEngine {
                         existing.title = title_trimmed.to_owned();
                     }
                     let dto = conv_to_dto(existing, &route, false);
-                    save_account_meta(&acc.vault_dir, &acc.meta)?;
+                    save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
                     return to_json(dto);
                 }
                 let conv_id = format!(
@@ -1596,7 +1623,7 @@ impl ProductionEngine {
                 };
                 let dto = conv_to_dto(&meta, &route, false);
                 acc.meta.conversations.push(meta);
-                save_account_meta(&acc.vault_dir, &acc.meta)?;
+                save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
                 to_json(dto)
             }
             BridgeRequest::DeleteConversation {
@@ -1621,7 +1648,7 @@ impl ProductionEngine {
                     .vault
                     .delete_conversation_messages(&conversation_id)
                     .map_err(|e| BridgeError::Io(e.to_string()))?;
-                save_account_meta(&acc.vault_dir, &acc.meta)?;
+                save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
                 to_json(serde_json::json!({
                     "ok": true,
                     "deleted_messages": deleted_messages
@@ -1689,7 +1716,7 @@ impl ProductionEngine {
                     .get(&conversation_id)
                     .is_some_and(|&until| until > now_ms());
                 let dto = conv_to_dto(conv, &route, typing);
-                save_account_meta(&acc.vault_dir, &acc.meta)?;
+                save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
                 to_json(dto)
             }
             BridgeRequest::ListMessages {
@@ -2030,10 +2057,41 @@ impl ProductionEngine {
                 let acc = self.unlocked.get_mut(&account_id).ok_or_else(|| {
                     BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
                 })?;
+                if device_id == acc.meta.current_device_id {
+                    return Err(BridgeError::InvalidArg("不能在此处吊销当前在线设备".into()));
+                }
+                let revoked_at = u64::try_from(now_ms()).unwrap_or(0);
+                let mut cert_hasher = blake3::Hasher::new();
+                cert_hasher.update(b"ECHO-v2.2-REVOKE-DEVICE|");
+                cert_hasher.update(acc.meta.account_id.as_bytes());
+                cert_hasher.update(b"|");
+                cert_hasher.update(device_id.as_bytes());
+                cert_hasher.update(&revoked_at.to_be_bytes());
+                let pol = MultiSelectPolicy::from_template(PolicyTemplate::Balanced)?;
+                let revocation_cert = acc
+                    .keypool
+                    .sign_transcript(&pol, b"ECHO-v2.2-REVOKE-CERT", cert_hasher.finalize().as_bytes())
+                    .and_then(|sig| {
+                        serde_json::to_vec(&sig)
+                            .map_err(|e| echo_crypto::CryptoError::InvalidArg(e.to_string()))
+                    })
+                    .unwrap_or_else(|_| acc.meta.root_pubkey.clone());
+                let _ = NodeRpcClient::call(
+                    &acc.meta.node_host,
+                    &WireNodeRpcRequest::RevokeDevice {
+                        revocation: WireDeviceRevocationRecord {
+                            device_id: device_id.clone(),
+                            uid: acc.meta.account_id.clone(),
+                            revocation_cert,
+                            revoked_at,
+                        },
+                        session_token: Some(acc.session_token.to_vec()),
+                    },
+                );
                 acc.meta
                     .devices
                     .retain(|d| d.device_id != device_id || d.is_current);
-                save_account_meta(&acc.vault_dir, &acc.meta)?;
+                save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
                 push_audit_entry(
                     &mut acc.audit_log,
                     &acc.vault_dir,
@@ -2154,7 +2212,7 @@ impl ProductionEngine {
             ARGON2_P_COST,
         )?;
 
-        // 4. Generate real modular ComponentKeyPool & seal under vault_key
+        // 4. Generate real modular ComponentKeyPool & CSPRNG node session token, seal under vault_key
         let device_id = Uuid::now_v7().to_string();
         let default_policy = MultiSelectPolicy::from_template(PolicyTemplate::Balanced)?;
         let keypool = ComponentKeyPool::generate_full_for_build(
@@ -2162,10 +2220,14 @@ impl ProductionEngine {
             default_policy.clone(),
             true,
         )?;
-        let sealed_keypool = keypool.seal_to_bytes(&SecretBytes32(*vault_key))?;
+        let secret_vk = SecretBytes32(*vault_key);
+        let sealed_keypool = keypool.seal_to_bytes(&secret_vk)?;
         let root_pubkey = derive_root_pubkey(&keypool);
+        let mut session_token = Zeroizing::new([0u8; 32]);
+        csprng_fill(&mut *session_token)?;
+        let sealed_session_token = seal_session_token(&secret_vk, &session_token)?;
 
-        // 5. Bootstrap account, PoW challenge-response, OPAQUE record, component PreKeys & mailbox on home echo-server
+        // 5. Bootstrap account, PoW challenge-response, OPAQUE record, component PreKeys, session token & mailbox on home echo-server
         let reg_pow_bits = bootstrap_account_on_node(
             host,
             &account_id,
@@ -2174,6 +2236,7 @@ impl ProductionEngine {
             &opaque_record,
             &recovery_backup,
             &keypool,
+            &session_token,
         )?;
 
         // 6. Persist encrypted SQLCipher vault & non-secret metadata only after node accepts
@@ -2200,6 +2263,8 @@ impl ProductionEngine {
             root_pubkey,
             last_mailbox_seq: 0,
             node_bootstrapped: true,
+            sealed_session_token,
+            sealed_conversations: Vec::new(),
             conversations: vec![PersistedConversationMeta {
                 id: saved_conv_id.clone(),
                 peer_id: String::new(),
@@ -2230,7 +2295,7 @@ impl ProductionEngine {
                 last_seen_label: "在线".to_owned(),
             }],
         };
-        save_account_meta(&acc_dir, &meta)?;
+        save_account_meta(&acc_dir, &meta, &secret_vk)?;
 
         // Insert initial encrypted audit entry into SQLCipher
         let _ = vault.insert_message(StoredMessage {
@@ -2251,7 +2316,6 @@ impl ProductionEngine {
             device_id,
             node_host: host.to_owned(),
         };
-        let secret_vk = SecretBytes32(*vault_key);
         let wasm_mods = default_wasm_mods();
         let _ = save_encrypted_json(&acc_dir.join("mods.enc"), &secret_vk, b"ECHO-MODS", &wasm_mods);
         let pow_desc = match reg_pow_bits {
@@ -2273,6 +2337,8 @@ impl ProductionEngine {
                 keypool,
                 vault_dir: acc_dir,
                 vault_key: secret_vk,
+                session_token,
+                peer_sig_cache: HashMap::new(),
                 msg_meta: HashMap::new(),
                 typing_until_ms: HashMap::new(),
                 pending_chunks: HashMap::new(),
@@ -2319,29 +2385,63 @@ impl ProductionEngine {
         let _server_sk = opaque_server_verify(s_state, &fin_msg)
             .map_err(|_| BridgeError::InvalidArg("主密码验证失败（OPAQUE 校验未通过）".into()))?;
 
-        // Unwrap SQLCipher master key
+        // Unwrap SQLCipher master key (Argon2id v2.2 primary, HKDF v2.1 fallback with auto-upgrade)
         let wrap_key = derive_local_wrap_key(trimmed, password.as_bytes(), &meta.vault_key_salt)?;
-        let vault_key_vec = Zeroizing::new(
-            aead_open(
-                AeadMode::XChaCha20Poly1305,
-                KdfMode::HkdfBlake3,
-                &wrap_key,
-                trimmed.as_bytes(),
-                &meta.sealed_vault_key,
-            )
-            .map_err(|_| BridgeError::InvalidArg("无法解封本地密钥金库".into()))?,
-        );
+        let mut needs_meta_save = false;
+        let vault_key_vec = match aead_open(
+            AeadMode::XChaCha20Poly1305,
+            KdfMode::HkdfBlake3,
+            &wrap_key,
+            trimmed.as_bytes(),
+            &meta.sealed_vault_key,
+        ) {
+            Ok(pt) => Zeroizing::new(pt),
+            Err(_) => {
+                let legacy_key = derive_local_wrap_key_legacy_v21(
+                    trimmed,
+                    password.as_bytes(),
+                    &meta.vault_key_salt,
+                )?;
+                let pt = Zeroizing::new(
+                    aead_open(
+                        AeadMode::XChaCha20Poly1305,
+                        KdfMode::HkdfBlake3,
+                        &legacy_key,
+                        trimmed.as_bytes(),
+                        &meta.sealed_vault_key,
+                    )
+                    .map_err(|_| BridgeError::InvalidArg("无法解封本地密钥金库".into()))?,
+                );
+                meta.sealed_vault_key = aead_seal(
+                    AeadMode::XChaCha20Poly1305,
+                    KdfMode::HkdfBlake3,
+                    &wrap_key,
+                    trimmed.as_bytes(),
+                    &pt,
+                )?;
+                needs_meta_save = true;
+                pt
+            }
+        };
         let vault_key: [u8; 32] = vault_key_vec
             .as_slice()
             .try_into()
             .map_err(|_| BridgeError::Internal("corrupt vault key length".into()))?;
+        let secret_vk = SecretBytes32(vault_key);
+        if unlock_account_conversations(&mut meta, &secret_vk)? {
+            needs_meta_save = true;
+        }
+        let (session_token, tok_migrated) = open_or_migrate_session_token(&mut meta, &secret_vk)?;
+        if tok_migrated {
+            needs_meta_save = true;
+        }
 
         let vault = SqlCipherVault::open(acc_dir.join("vault.db"), &vault_key, 2)
             .map_err(|e| BridgeError::Io(e.to_string()))?;
         let chunk_store = EncryptedChunkStore::open(acc_dir.join("chunks"), vault_key)
             .map_err(|e| BridgeError::Io(e.to_string()))?;
 
-        let keypool = open_or_migrate_keypool(&acc_dir, &mut meta, &SecretBytes32(vault_key))?;
+        let keypool = open_or_migrate_keypool(&acc_dir, &mut meta, &secret_vk)?;
         if !meta.node_bootstrapped
             && bootstrap_account_on_node(
                 &meta.node_host,
@@ -2351,15 +2451,24 @@ impl ProductionEngine {
                 &meta.opaque_record,
                 &meta.recovery_backup,
                 &keypool,
+                &session_token,
             )
             .is_ok()
         {
             meta.node_bootstrapped = true;
-            save_account_meta(&acc_dir, &meta)?;
+            needs_meta_save = true;
+        }
+        if needs_meta_save {
+            save_account_meta(&acc_dir, &meta, &secret_vk)?;
         }
 
-        // Submit server-side login PoW challenge-response (honors node operator's login_pow policy)
-        let login_pow_bits = verify_login_pow_on_node(&meta.node_host, &meta.account_id)?;
+        // Submit server-side login PoW challenge-response and bind/refresh active session token hash
+        let login_pow_bits = verify_login_pow_on_node(
+            &meta.node_host,
+            &meta.account_id,
+            Some(&meta.current_device_id),
+            Some(hash_wire_session_token(&*session_token)),
+        )?;
 
         let dto = AccountViewDto {
             account_id: meta.account_id.clone(),
@@ -2367,7 +2476,6 @@ impl ProductionEngine {
             device_id: meta.current_device_id.clone(),
             node_host: meta.node_host.clone(),
         };
-        let secret_vk = SecretBytes32(vault_key);
         let msg_meta = load_encrypted_msg_meta(&acc_dir, &secret_vk);
         let wasm_mods = load_and_merge_wasm_mods(&acc_dir, &secret_vk);
         let mut audit_log = load_encrypted_json::<Vec<SecurityAuditEntryDto>>(
@@ -2396,6 +2504,8 @@ impl ProductionEngine {
                 keypool,
                 vault_dir: acc_dir,
                 vault_key: secret_vk,
+                session_token,
+                peer_sig_cache: HashMap::new(),
                 msg_meta,
                 typing_until_ms: HashMap::new(),
                 pending_chunks: HashMap::new(),
@@ -2439,12 +2549,27 @@ impl ProductionEngine {
             .as_slice()
             .try_into()
             .map_err(|_| BridgeError::Internal("corrupt recovered vault key".into()))?;
+        let secret_vk = SecretBytes32(vault_key);
+        let mut dirty = unlock_account_conversations(&mut meta, &secret_vk)?;
+        let (session_token, tok_migrated) = open_or_migrate_session_token(&mut meta, &secret_vk)?;
+        if tok_migrated {
+            dirty = true;
+        }
 
         let vault = SqlCipherVault::open(acc_dir.join("vault.db"), &vault_key, 2)
             .map_err(|e| BridgeError::Io(e.to_string()))?;
         let chunk_store = EncryptedChunkStore::open(acc_dir.join("chunks"), vault_key)
             .map_err(|e| BridgeError::Io(e.to_string()))?;
-        let keypool = open_or_migrate_keypool(&acc_dir, &mut meta, &SecretBytes32(vault_key))?;
+        let keypool = open_or_migrate_keypool(&acc_dir, &mut meta, &secret_vk)?;
+        if dirty {
+            save_account_meta(&acc_dir, &meta, &secret_vk)?;
+        }
+        let _ = verify_login_pow_on_node(
+            &meta.node_host,
+            &meta.account_id,
+            Some(&meta.current_device_id),
+            Some(hash_wire_session_token(&*session_token)),
+        );
 
         let dto = AccountViewDto {
             account_id: meta.account_id.clone(),
@@ -2452,7 +2577,6 @@ impl ProductionEngine {
             device_id: meta.current_device_id.clone(),
             node_host: meta.node_host.clone(),
         };
-        let secret_vk = SecretBytes32(vault_key);
         let msg_meta = load_encrypted_msg_meta(&acc_dir, &secret_vk);
         let wasm_mods = load_and_merge_wasm_mods(&acc_dir, &secret_vk);
         let mut audit_log = load_encrypted_json::<Vec<SecurityAuditEntryDto>>(
@@ -2477,6 +2601,8 @@ impl ProductionEngine {
                 keypool,
                 vault_dir: acc_dir,
                 vault_key: secret_vk,
+                session_token,
+                peer_sig_cache: HashMap::new(),
                 msg_meta,
                 typing_until_ms: HashMap::new(),
                 pending_chunks: HashMap::new(),
@@ -2825,7 +2951,7 @@ impl ProductionEngine {
             acc.meta.conversations[conv_idx].last_preview = body.clone();
             acc.meta.conversations[conv_idx].last_message_at_ms = sent_at_ms;
             acc.meta.conversations[conv_idx].draft_text.clear();
-            save_account_meta(&acc.vault_dir, &acc.meta)?;
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
 
             return Ok(MessageViewDto {
                 msg_id,
@@ -3010,7 +3136,7 @@ impl ProductionEngine {
         acc.meta.conversations[conv_idx].last_preview = text.to_owned();
         acc.meta.conversations[conv_idx].last_message_at_ms = sent_at_ms;
         acc.meta.conversations[conv_idx].draft_text.clear();
-        save_account_meta(&acc.vault_dir, &acc.meta)?;
+        save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
 
         Ok(MessageViewDto {
             msg_id,
@@ -3101,13 +3227,10 @@ impl ProductionEngine {
             let acc = self.unlocked.get_mut(account_id).ok_or_else(|| {
                 BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
             })?;
-            let rows = acc
+            let target = acc
                 .vault
-                .list_conversation_messages(conversation_id, 500)
-                .map_err(|e| BridgeError::Io(e.to_string()))?;
-            let target = rows
-                .into_iter()
-                .find(|m| m.msg_id == msg_id)
+                .get_message_by_id(conversation_id, msg_id)
+                .map_err(|e| BridgeError::Io(e.to_string()))?
                 .ok_or_else(|| BridgeError::InvalidArg(format!("未找到消息 {msg_id}")))?;
             let is_out = target.sender_uid == acc.meta.account_id;
             acc.vault
@@ -3139,7 +3262,7 @@ impl ProductionEngine {
                     }
                 }
             }
-            save_account_meta(&acc.vault_dir, &acc.meta)?;
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
             is_out
         };
 
@@ -3170,13 +3293,10 @@ impl ProductionEngine {
             let acc = self.unlocked.get_mut(account_id).ok_or_else(|| {
                 BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
             })?;
-            let rows = acc
+            let target = acc
                 .vault
-                .list_conversation_messages(conversation_id, 500)
-                .map_err(|e| BridgeError::Io(e.to_string()))?;
-            let target = rows
-                .into_iter()
-                .find(|m| m.msg_id == msg_id)
+                .get_message_by_id(conversation_id, msg_id)
+                .map_err(|e| BridgeError::Io(e.to_string()))?
                 .ok_or_else(|| BridgeError::InvalidArg(format!("未找到消息 {msg_id}")))?;
             if target.sender_uid != acc.meta.account_id {
                 return Err(BridgeError::InvalidArg("只能编辑自己发送的消息".into()));
@@ -3199,7 +3319,7 @@ impl ProductionEngine {
                     }
                 }
             }
-            save_account_meta(&acc.vault_dir, &acc.meta)?;
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
             let mut updated_msg = target;
             updated_msg.body = trimmed.to_owned();
             stored_msg_to_dto(updated_msg, &acc.meta, &acc.msg_meta)
@@ -3225,13 +3345,10 @@ impl ProductionEngine {
             let acc = self.unlocked.get(account_id).ok_or_else(|| {
                 BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
             })?;
-            let rows = acc
+            let target = acc
                 .vault
-                .list_conversation_messages(from_conversation_id, 500)
-                .map_err(|e| BridgeError::Io(e.to_string()))?;
-            let target = rows
-                .into_iter()
-                .find(|m| m.msg_id == msg_id)
+                .get_message_by_id(from_conversation_id, msg_id)
+                .map_err(|e| BridgeError::Io(e.to_string()))?
                 .ok_or_else(|| BridgeError::InvalidArg(format!("未找到要转发的消息 {msg_id}")))?;
             let att = if let Some(meta) = acc.msg_meta.get(msg_id) {
                 if let (Some(chunk_ref), Some(name), Some(mime)) = (
@@ -3380,7 +3497,7 @@ impl ProductionEngine {
                 group_relay_enabled: enabled,
                 ..WireExtPayload::default()
             };
-            save_account_meta(&acc.vault_dir, &acc.meta)?;
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
             (info, ext)
         };
         let _ = self.send_control_to_conversation(
@@ -3462,7 +3579,7 @@ impl ProductionEngine {
                 "mls",
                 notice,
             );
-            save_account_meta(&acc.vault_dir, &acc.meta)?;
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
             (info, ext)
         };
         let _ = self.send_control_to_conversation(
@@ -3541,7 +3658,7 @@ impl ProductionEngine {
                 "mls",
                 notice,
             );
-            save_account_meta(&acc.vault_dir, &acc.meta)?;
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
             (info, ext)
         };
         let _ = self.send_control_to_conversation(
@@ -3589,7 +3706,7 @@ impl ProductionEngine {
                 group_relay_enabled: conv.group_relay_enabled,
                 ..WireExtPayload::default()
             };
-            save_account_meta(&acc.vault_dir, &acc.meta)?;
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
             (info, ext)
         };
         let _ = self.send_control_to_conversation(
@@ -4107,16 +4224,32 @@ impl ProductionEngine {
             BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
         })?;
         let key = derive_local_wrap_key(&acc.meta.account_id, passphrase.as_bytes(), &salt)?;
-        let pt = Zeroizing::new(
-            aead_open(
-                AeadMode::XChaCha20Poly1305,
-                KdfMode::HkdfBlake3,
-                &key,
-                b"ECHO-v2.1-ENCRYPTED-BACKUP",
-                &raw[36..],
-            )
-            .map_err(|_| BridgeError::InvalidArg("备份口令错误或备份文件已损坏".into()))?,
-        );
+        let pt = match aead_open(
+            AeadMode::XChaCha20Poly1305,
+            KdfMode::HkdfBlake3,
+            &key,
+            b"ECHO-v2.1-ENCRYPTED-BACKUP",
+            &raw[36..],
+        ) {
+            Ok(p) => Zeroizing::new(p),
+            Err(_) => {
+                let legacy_key = derive_local_wrap_key_legacy_v21(
+                    &acc.meta.account_id,
+                    passphrase.as_bytes(),
+                    &salt,
+                )?;
+                Zeroizing::new(
+                    aead_open(
+                        AeadMode::XChaCha20Poly1305,
+                        KdfMode::HkdfBlake3,
+                        &legacy_key,
+                        b"ECHO-v2.1-ENCRYPTED-BACKUP",
+                        &raw[36..],
+                    )
+                    .map_err(|_| BridgeError::InvalidArg("备份口令错误或备份文件已损坏".into()))?,
+                )
+            }
+        };
         let parsed: serde_json::Value = serde_json::from_slice(&pt)
             .map_err(|e| BridgeError::InvalidArg(format!("解析备份数据失败: {e}")))?;
         if let Ok(convs) =
@@ -4145,7 +4278,7 @@ impl ProductionEngine {
                 }
             }
         }
-        save_account_meta(&acc.vault_dir, &acc.meta)?;
+        save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
         push_audit_entry(
             &mut acc.audit_log,
             &acc.vault_dir,
@@ -4195,7 +4328,11 @@ impl ProductionEngine {
         account_id: &str,
         wait_timeout_ms: Option<u64>,
     ) -> Result<(usize, usize), BridgeError> {
-        let (node_host, queue_id, last_seq) = {
+        const MAX_PENDING_TRANSFERS: usize = 32;
+        const MAX_CHUNKS_PER_TRANSFER: u32 = 512;
+        const MAX_CHUNKED_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+        let (node_host, queue_id, last_seq, session_tok_vec) = {
             let acc = self.unlocked.get_mut(account_id).ok_or_else(|| {
                 BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
             })?;
@@ -4208,14 +4345,16 @@ impl ProductionEngine {
                     &acc.meta.opaque_record,
                     &acc.meta.recovery_backup,
                     &acc.keypool,
+                    &acc.session_token,
                 )?;
                 acc.meta.node_bootstrapped = true;
-                save_account_meta(&acc.vault_dir, &acc.meta)?;
+                save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
             }
             (
                 acc.meta.node_host.clone(),
                 mailbox_queue_id(&acc.meta.account_id),
                 acc.meta.last_mailbox_seq,
+                acc.session_token.to_vec(),
             )
         };
 
@@ -4228,6 +4367,7 @@ impl ProductionEngine {
                     queue_id: queue_id.clone(),
                     after_seq: last_seq,
                     timeout_ms: clamped,
+                    session_token: Some(session_tok_vec.clone()),
                 },
                 Duration::from_millis(clamped.saturating_add(4_000)),
             )
@@ -4237,6 +4377,7 @@ impl ProductionEngine {
                 &WireNodeRpcRequest::MailboxFetch {
                     queue_id: queue_id.clone(),
                     after_seq: last_seq,
+                    session_token: Some(session_tok_vec.clone()),
                 },
             )
         };
@@ -4276,6 +4417,7 @@ impl ProductionEngine {
 
         let mut imported = 0usize;
         let mut meta_dirty = false;
+        let mut convs_dirty = false;
         let mut max_seq = acc.meta.last_mailbox_seq;
         // Outgoing E2EE delivery receipts to dispatch after importing this batch:
         // (target_sender_uid, is_group, group_id, msg_id, conv_policy_dto)
@@ -4297,21 +4439,24 @@ impl ProductionEngine {
         )> = Vec::new();
 
         for (seq, outer_bytes) in items {
-            max_seq = max_seq.max(seq);
             let Ok(env) = WireSealedEnvelope::decode(&outer_bytes) else {
+                max_seq = max_seq.max(seq);
                 continue;
             };
             let Ok(policy) = parse_policy_dto(&env.policy) else {
+                max_seq = max_seq.max(seq);
                 continue;
             };
             let Ok(shared_secret) = acc.keypool.decaps_for_policy(&policy, &env.kem_ciphertexts)
             else {
+                max_seq = max_seq.max(seq);
                 continue;
             };
-            let aad = format!(
-                "ECHO-v2.1-SEALED|{}|{}",
-                acc.meta.account_id,
-                blake3::hash(&env.aad_nonce).to_hex()
+            let aad = build_outer_envelope_aad(
+                env.version,
+                &acc.meta.account_id,
+                &env.aad_nonce,
+                &env.policy,
             );
             let Ok(msg_key) = kdf_chain_derive_32(
                 &policy.kdf_algs,
@@ -4319,43 +4464,108 @@ impl ProductionEngine {
                 shared_secret.as_bytes(),
                 aad.as_bytes(),
             ) else {
+                max_seq = max_seq.max(seq);
                 continue;
             };
-            let Ok(pt) =
+            let Ok(pt) = Zeroizing::new(
                 cascaded_aead_open(&policy, &msg_key, aad.as_bytes(), &env.aead_ciphertext)
-            else {
+                    .unwrap_or_default(),
+            )
+            .is_empty()
+            .then_some(())
+            .map_or_else(
+                || cascaded_aead_open(&policy, &msg_key, aad.as_bytes(), &env.aead_ciphertext),
+                |()| Err(echo_crypto::CryptoError::VerifyFailed("empty envelope".into())),
+            ) else {
+                max_seq = max_seq.max(seq);
                 continue;
             };
+            let pt = Zeroizing::new(pt);
             let Ok(inner) = InnerMessagePayload::decode(&pt) else {
+                max_seq = max_seq.max(seq);
                 continue;
             };
 
-            let transcript = build_msg_sig_transcript(
-                &inner.msg_id,
-                &inner.sender_uid,
-                &inner.recipient_uid,
-                inner.sent_at_ms,
-                &inner.body,
-            );
+            // 1. Verify sender_sig_pks belong to the authentic sender_uid registered on their home node!
+            match verify_authentic_sender_sig_keys(acc, &inner.sender_uid, &inner.sender_sig_pks) {
+                Ok(()) => {}
+                Err(BridgeError::Io(_)) => {
+                    // Transient network failure reaching federated sender node: do NOT ack past `seq`!
+                    break;
+                }
+                Err(_) => {
+                    let sender_for_audit = inner.sender_uid.clone();
+                    push_audit_entry(
+                        &mut acc.audit_log,
+                        &acc.vault_dir,
+                        &acc.vault_key,
+                        "crypto",
+                        format!("拦截伪造发送者签名公钥信封 (声称发送者: {sender_for_audit})"),
+                    );
+                    max_seq = max_seq.max(seq);
+                    continue;
+                }
+            }
+
+            // 2. Verify m-of-m multi-signature over the full payload transcript (`ECI4` full fields, `ECI1..3` compat)
             let wire_sig = MultiSignature {
-                policy_hash: inner.sig_policy_hash,
+                policy_hash: inner.sig_policy_hash.clone(),
                 entries: inner
                     .signatures
-                    .into_iter()
-                    .map(|(alg_id, signature)| AlgSignatureEntry { alg_id, signature })
+                    .iter()
+                    .map(|(alg_id, signature)| AlgSignatureEntry {
+                        alg_id: *alg_id,
+                        signature: signature.clone(),
+                    })
                     .collect(),
             };
-            if multi_sig_verify(
-                &policy,
-                &inner.sender_sig_pks,
-                b"ECHO-v2.1-MSG-SIG",
-                transcript.as_bytes(),
-                &wire_sig,
-            )
-            .is_err()
-            {
+            let sig_ok = if inner.wire_version >= 4 {
+                let transcript_v4 = build_msg_sig_transcript_v4(
+                    &inner.msg_id,
+                    &inner.sender_uid,
+                    &inner.sender_name,
+                    &inner.recipient_uid,
+                    inner.is_group,
+                    inner.sent_at_ms,
+                    &inner.body,
+                    inner.disappearing_ttl_secs,
+                    inner.reply_to_msg_id.as_deref(),
+                    inner.reply_to_preview.as_deref(),
+                    inner.attachment_name.as_deref(),
+                    inner.attachment_mime.as_deref(),
+                    inner.attachment_bytes.as_deref(),
+                    inner.ext_json.as_deref(),
+                );
+                multi_sig_verify(
+                    &policy,
+                    &inner.sender_sig_pks,
+                    b"ECHO-v2.2-MSG-SIG-V4",
+                    &transcript_v4,
+                    &wire_sig,
+                )
+                .is_ok()
+            } else {
+                let transcript = build_msg_sig_transcript(
+                    &inner.msg_id,
+                    &inner.sender_uid,
+                    &inner.recipient_uid,
+                    inner.sent_at_ms,
+                    &inner.body,
+                );
+                multi_sig_verify(
+                    &policy,
+                    &inner.sender_sig_pks,
+                    b"ECHO-v2.1-MSG-SIG",
+                    transcript.as_bytes(),
+                    &wire_sig,
+                )
+                .is_ok()
+            };
+            if !sig_ok {
+                max_seq = max_seq.max(seq);
                 continue;
             }
+            max_seq = max_seq.max(seq);
 
             let ext: WireExtPayload = inner
                 .ext_json
@@ -4364,7 +4574,7 @@ impl ProductionEngine {
                 .unwrap_or_default();
 
             // Resolve target conversation (group by group_id OR DM by sender_uid)
-            let conv_id = resolve_or_create_incoming_conv(
+            let (conv_id, existed_before) = resolve_or_create_incoming_conv(
                 acc,
                 &inner.sender_uid,
                 inner.is_group,
@@ -4373,6 +4583,52 @@ impl ProductionEngine {
                 inner.disappearing_ttl_secs,
                 inner.sent_at_ms,
             );
+            if !existed_before {
+                convs_dirty = true;
+            }
+
+            // 3. Enforce conversation policy anti-downgrade & PQ-MLS group membership authorization
+            if let Some(conv) = acc.meta.conversations.iter().find(|c| c.id == conv_id) {
+                if existed_before {
+                    if let Ok(conv_pol) = parse_policy_dto(&conv.crypto_policy) {
+                        if conv_pol.is_downgrade_to(&policy) {
+                            push_audit_entry(
+                                &mut acc.audit_log,
+                                &acc.vault_dir,
+                                &acc.vault_key,
+                                "crypto",
+                                format!(
+                                    "拦截未授权的入站加密策略降级信封 (会话 {conv_id}, 发送者 {})",
+                                    inner.sender_uid
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                    if conv.is_group
+                        && !conv.group_members.is_empty()
+                        && !conv.group_members.iter().any(|m| m == &inner.sender_uid)
+                    {
+                        push_audit_entry(
+                            &mut acc.audit_log,
+                            &acc.vault_dir,
+                            &acc.vault_key,
+                            "mls",
+                            format!(
+                                "拒绝非群成员 {} 发送的群消息/控制帧 (会话 {conv_id})",
+                                inner.sender_uid
+                            ),
+                        );
+                        continue;
+                    }
+                } else if conv.is_group
+                    && !ext.group_members.is_empty()
+                    && !ext.group_members.iter().any(|m| m == &inner.sender_uid)
+                {
+                    acc.meta.conversations.retain(|c| c.id != conv_id);
+                    continue;
+                }
+            }
 
             match ext.kind.as_str() {
                 "typing" => {
@@ -4429,26 +4685,35 @@ impl ProductionEngine {
                 }
                 "edit" => {
                     if let Some(ref target_id) = ext.target_msg_id {
-                        let _ = acc.vault.update_message_body(&conv_id, target_id, &inner.body);
-                        let entry = acc.msg_meta.entry(target_id.clone()).or_default();
-                        entry.edited_at_ms = Some(inner.sent_at_ms);
-                        meta_dirty = true;
-                        imported = imported.saturating_add(1);
+                        if let Ok(Some(orig)) = acc.vault.get_message_by_id(&conv_id, target_id) {
+                            if orig.sender_uid != "system" && orig.sender_uid == inner.sender_uid {
+                                let _ =
+                                    acc.vault.update_message_body(&conv_id, target_id, &inner.body);
+                                let entry = acc.msg_meta.entry(target_id.clone()).or_default();
+                                entry.edited_at_ms = Some(inner.sent_at_ms);
+                                meta_dirty = true;
+                                imported = imported.saturating_add(1);
+                            }
+                        }
                     }
                     continue;
                 }
                 "recall" => {
                     if let Some(ref target_id) = ext.target_msg_id {
-                        let _ = acc.vault.recall_message(
-                            &conv_id,
-                            &inner.sender_uid,
-                            "remote",
-                            target_id,
-                            now_ms(),
-                        );
-                        acc.msg_meta.remove(target_id);
-                        meta_dirty = true;
-                        imported = imported.saturating_add(1);
+                        if let Ok(Some(orig)) = acc.vault.get_message_by_id(&conv_id, target_id) {
+                            if orig.sender_uid != "system" && orig.sender_uid == inner.sender_uid {
+                                let _ = acc.vault.recall_message(
+                                    &conv_id,
+                                    &orig.sender_uid,
+                                    &orig.sender_device_id,
+                                    target_id,
+                                    now_ms(),
+                                );
+                                acc.msg_meta.remove(target_id);
+                                meta_dirty = true;
+                                imported = imported.saturating_add(1);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -4471,6 +4736,7 @@ impl ProductionEngine {
                         }
                         conv.last_preview = inner.body.clone();
                         conv.last_message_at_ms = conv.last_message_at_ms.max(inner.sent_at_ms);
+                        convs_dirty = true;
                     }
                     let _ = acc.vault.insert_message(StoredMessage {
                         msg_id: inner.msg_id,
@@ -4533,9 +4799,27 @@ impl ProductionEngine {
                     continue;
                 }
                 "chunk_part" => {
+                    if ext.total_chunks == 0
+                        || ext.total_chunks > MAX_CHUNKS_PER_TRANSFER
+                        || ext.chunk_index >= ext.total_chunks
+                        || ext.total_size == 0
+                        || ext.total_size > MAX_CHUNKED_FILE_BYTES
+                    {
+                        continue;
+                    }
                     if let (Some(tid), Some(part_bytes)) =
                         (ext.transfer_id.clone(), inner.attachment_bytes)
                     {
+                        if part_bytes.len() as u64 > MAX_CHUNKED_FILE_BYTES {
+                            continue;
+                        }
+                        if !acc.pending_chunks.contains_key(&tid)
+                            && acc.pending_chunks.len() >= MAX_PENDING_TRANSFERS
+                        {
+                            if let Some(evict_key) = acc.pending_chunks.keys().next().cloned() {
+                                acc.pending_chunks.remove(&evict_key);
+                            }
+                        }
                         let assembly = acc.pending_chunks.entry(tid.clone()).or_insert_with(|| {
                             let safe_name = inner
                                 .attachment_name
@@ -4552,17 +4836,31 @@ impl ProductionEngine {
                                 file_name: safe_name,
                                 mime,
                                 caption: inner.body.clone(),
-                                total_chunks: ext.total_chunks.max(1),
+                                total_chunks: ext.total_chunks,
                                 total_size: ext.total_size,
                                 disappearing_ttl_secs: inner.disappearing_ttl_secs,
                                 sent_at_ms: inner.sent_at_ms,
                                 parts: HashMap::new(),
                             }
                         });
+                        if assembly.sender_uid != inner.sender_uid
+                            || assembly.conversation_id != conv_id
+                            || ext.chunk_index >= assembly.total_chunks
+                        {
+                            continue;
+                        }
                         assembly.parts.insert(ext.chunk_index, part_bytes);
                         if assembly.parts.len() as u32 >= assembly.total_chunks {
                             if let Some(done) = acc.pending_chunks.remove(&tid) {
-                                let mut full = Vec::with_capacity(done.total_size as usize);
+                                let sum_len: usize =
+                                    done.parts.values().map(Vec::len).sum();
+                                if sum_len == 0
+                                    || sum_len as u64 > MAX_CHUNKED_FILE_BYTES
+                                    || sum_len as u64 != done.total_size
+                                {
+                                    continue;
+                                }
+                                let mut full = Vec::with_capacity(sum_len);
                                 for idx in 0..done.total_chunks {
                                     if let Some(p) = done.parts.get(&idx) {
                                         full.extend_from_slice(p);
@@ -4607,6 +4905,7 @@ impl ProductionEngine {
                                         conv.last_message_at_ms =
                                             conv.last_message_at_ms.max(done.sent_at_ms);
                                         conv.unread_count = conv.unread_count.saturating_add(1);
+                                        convs_dirty = true;
                                     }
                                     imported = imported.saturating_add(1);
                                 }
@@ -4623,7 +4922,17 @@ impl ProductionEngine {
             let effective_sender = ext
                 .origin_sender_uid
                 .as_deref()
-                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    !s.is_empty()
+                        && (!inner.is_group
+                            || ext.group_members.iter().any(|m| m == *s)
+                            || acc
+                                .meta
+                                .conversations
+                                .iter()
+                                .find(|c| c.id == conv_id)
+                                .is_some_and(|c| c.group_members.iter().any(|m| m == *s)))
+                })
                 .unwrap_or(&inner.sender_uid)
                 .to_owned();
 
@@ -4634,6 +4943,7 @@ impl ProductionEngine {
                     for m in &ext.group_members {
                         if !conv.group_members.iter().any(|existing| existing == m) {
                             conv.group_members.push(m.clone());
+                            convs_dirty = true;
                         }
                     }
                     for m in &conv.group_members {
@@ -4716,6 +5026,7 @@ impl ProductionEngine {
                     conv.last_preview = inner.body.clone();
                     conv.last_message_at_ms = conv.last_message_at_ms.max(inner.sent_at_ms);
                     conv.unread_count = conv.unread_count.saturating_add(1);
+                    convs_dirty = true;
                 }
                 if has_rich_meta(&meta_entry) {
                     acc.msg_meta.insert(msg_id_for_meta.clone(), meta_entry);
@@ -4787,14 +5098,17 @@ impl ProductionEngine {
 
         if max_seq > acc.meta.last_mailbox_seq {
             acc.meta.last_mailbox_seq = max_seq;
-            save_account_meta(&acc.vault_dir, &acc.meta)?;
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
             let _ = NodeRpcClient::call(
                 &acc.meta.node_host,
                 &WireNodeRpcRequest::MailboxBatchAck {
                     queue_id,
                     up_to_seq: max_seq,
+                    session_token: Some(session_tok_vec),
                 },
             );
+        } else if convs_dirty {
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
         }
 
         // Dispatch queued automatic delivery receipts (best-effort, E2EE sealed)
@@ -4904,7 +5218,7 @@ impl ProductionEngine {
         }
 
         conv.crypto_policy = policy_to_dto(&next_policy);
-        save_account_meta(&acc.vault_dir, &acc.meta)?;
+        save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
 
         let est = next_policy.estimate_cost();
         push_audit_entry(
@@ -5324,6 +5638,22 @@ fn derive_local_wrap_key(
     password: &[u8],
     salt: &[u8; 32],
 ) -> Result<SecretBytes32, BridgeError> {
+    Ok(derive_password_wrap_key_argon2id(
+        b"ECHO-v2.2-LOCAL-VAULT-WRAP",
+        account_id,
+        password,
+        salt,
+        ARGON2_M_KIB,
+        ARGON2_T_COST,
+        ARGON2_P_COST,
+    )?)
+}
+
+fn derive_local_wrap_key_legacy_v21(
+    account_id: &str,
+    password: &[u8],
+    salt: &[u8; 32],
+) -> Result<SecretBytes32, BridgeError> {
     let mut ikm = Zeroizing::new(Vec::with_capacity(account_id.len() + password.len() + 32));
     ikm.extend_from_slice(account_id.as_bytes());
     ikm.push(0);
@@ -5337,8 +5667,88 @@ fn derive_local_wrap_key(
     )?)
 }
 
-fn save_account_meta(dir: &Path, meta: &PersistedAccountMeta) -> Result<(), BridgeError> {
-    let bytes = serde_json::to_vec_pretty(meta)
+fn seal_session_token(
+    vault_key: &SecretBytes32,
+    raw_token: &[u8; 32],
+) -> Result<Vec<u8>, BridgeError> {
+    Ok(aead_seal(
+        AeadMode::XChaCha20Poly1305,
+        KdfMode::HkdfBlake3,
+        vault_key,
+        b"ECHO-v2.2-SESSION-TOKEN",
+        raw_token,
+    )?)
+}
+
+fn open_or_migrate_session_token(
+    meta: &mut PersistedAccountMeta,
+    vault_key: &SecretBytes32,
+) -> Result<(Zeroizing<[u8; 32]>, bool), BridgeError> {
+    if !meta.sealed_session_token.is_empty() {
+        if let Ok(pt) = aead_open(
+            AeadMode::XChaCha20Poly1305,
+            KdfMode::HkdfBlake3,
+            vault_key,
+            b"ECHO-v2.2-SESSION-TOKEN",
+            &meta.sealed_session_token,
+        ) {
+            let pt_z = Zeroizing::new(pt);
+            if let Ok(arr) = <[u8; 32]>::try_from(pt_z.as_slice()) {
+                return Ok((Zeroizing::new(arr), false));
+            }
+        }
+    }
+    let mut fresh = Zeroizing::new([0u8; 32]);
+    csprng_fill(&mut *fresh)?;
+    meta.sealed_session_token = seal_session_token(vault_key, &fresh)?;
+    Ok((fresh, true))
+}
+
+fn unlock_account_conversations(
+    meta: &mut PersistedAccountMeta,
+    vault_key: &SecretBytes32,
+) -> Result<bool, BridgeError> {
+    if !meta.sealed_conversations.is_empty() {
+        let pt = Zeroizing::new(
+            aead_open(
+                AeadMode::XChaCha20Poly1305,
+                KdfMode::HkdfBlake3,
+                vault_key,
+                b"ECHO-v2.2-CONVERSATIONS",
+                &meta.sealed_conversations,
+            )
+            .map_err(|_| BridgeError::InvalidArg("会话元数据解密失败".into()))?,
+        );
+        let convs: Vec<PersistedConversationMeta> = serde_json::from_slice(&pt)
+            .map_err(|e| BridgeError::InvalidArg(format!("corrupt sealed conversations: {e}")))?;
+        meta.conversations = convs;
+        return Ok(false);
+    }
+    // Legacy v2.1 plaintext conversations present in `meta.json` -> signal immediate encrypted migration
+    Ok(!meta.conversations.is_empty())
+}
+
+fn save_account_meta(
+    dir: &Path,
+    meta: &PersistedAccountMeta,
+    vault_key: &SecretBytes32,
+) -> Result<(), BridgeError> {
+    let conv_pt = Zeroizing::new(
+        serde_json::to_vec(&meta.conversations)
+            .map_err(|e| BridgeError::Internal(format!("encode conversations failed: {e}")))?,
+    );
+    let sealed_convs = aead_seal(
+        AeadMode::XChaCha20Poly1305,
+        KdfMode::HkdfBlake3,
+        vault_key,
+        b"ECHO-v2.2-CONVERSATIONS",
+        &conv_pt,
+    )?;
+    let mut disk_meta = meta.clone();
+    disk_meta.sealed_conversations = sealed_convs;
+    disk_meta.conversations.clear();
+
+    let bytes = serde_json::to_vec_pretty(&disk_meta)
         .map_err(|e| BridgeError::Internal(format!("encode account meta failed: {e}")))?;
     let tmp = dir.join("meta.json.tmp");
     fs::write(&tmp, &bytes).map_err(|e| BridgeError::Io(e.to_string()))?;
@@ -5409,7 +5819,7 @@ fn open_or_migrate_keypool(
         let kp = ComponentKeyPool::open_from_bytes(&meta.sealed_keypool, vault_key)?;
         if meta.root_pubkey.is_empty() {
             meta.root_pubkey = derive_root_pubkey(&kp);
-            save_account_meta(acc_dir, meta)?;
+            save_account_meta(acc_dir, meta, vault_key)?;
         }
         return Ok(kp);
     }
@@ -5418,10 +5828,11 @@ fn open_or_migrate_keypool(
     meta.sealed_keypool = kp.seal_to_bytes(vault_key)?;
     meta.root_pubkey = derive_root_pubkey(&kp);
     meta.node_bootstrapped = false;
-    save_account_meta(acc_dir, meta)?;
+    save_account_meta(acc_dir, meta, vault_key)?;
     Ok(kp)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bootstrap_account_on_node(
     node_host: &str,
     account_id: &str,
@@ -5430,6 +5841,7 @@ fn bootstrap_account_on_node(
     opaque_record: &OpaqueRegistrationRecord,
     recovery_backup: &EncryptedVaultBackup,
     keypool: &ComponentKeyPool,
+    raw_session_token: &[u8; 32],
 ) -> Result<Option<u8>, BridgeError> {
     let (pow_solution, pow_bits) =
         request_and_solve_pow(node_host, WirePowAction::Register, account_id)?;
@@ -5451,6 +5863,9 @@ fn bootstrap_account_on_node(
             created_at: now_u64,
         })
         .collect();
+
+    let session_hash = hash_wire_session_token(raw_session_token);
+    let session_expires = now_u64.saturating_add(7 * 24 * 3600 * 1000);
 
     let bootstrap_req = WireNodeRpcRequest::AccountBootstrap {
         req: Box::new(WireAccountBootstrapRequest {
@@ -5483,8 +5898,8 @@ fn bootstrap_account_on_node(
                 updated_at: now_u64,
             }),
         }),
-        initial_session_token_hash: None,
-        session_expires_at: None,
+        initial_session_token_hash: Some(session_hash),
+        session_expires_at: Some(session_expires),
         pow_solution,
     };
 
@@ -5508,18 +5923,26 @@ fn bootstrap_account_on_node(
         &WireNodeRpcRequest::MailboxAuthorize {
             queue_id: mailbox_queue_id(account_id),
             capability_token: delivery_capability_token(account_id, root_pubkey),
+            session_token: Some(raw_session_token.to_vec()),
         },
     )?;
     Ok(pow_bits)
 }
 
-fn verify_login_pow_on_node(node_host: &str, account_id: &str) -> Result<Option<u8>, BridgeError> {
+fn verify_login_pow_on_node(
+    node_host: &str,
+    account_id: &str,
+    device_id: Option<&str>,
+    session_token_hash: Option<[u8; 32]>,
+) -> Result<Option<u8>, BridgeError> {
     let (pow_solution, _) = request_and_solve_pow(node_host, WirePowAction::Login, account_id)?;
     let resp = NodeRpcClient::call(
         node_host,
         &WireNodeRpcRequest::VerifyLoginPow {
             uid: account_id.to_owned(),
             pow_solution,
+            device_id: device_id.map(str::to_owned),
+            session_token_hash,
         },
     )
     .map_err(|err| {
@@ -5544,6 +5967,23 @@ fn verify_login_pow_on_node(node_host: &str, account_id: &str) -> Result<Option<
     }
 }
 
+fn build_outer_envelope_aad(
+    version: u8,
+    recipient_uid: &str,
+    aad_nonce: &[u8; 16],
+    policy: &BridgeMultiSelectPolicy,
+) -> String {
+    let nonce_hex = blake3::hash(aad_nonce).to_hex();
+    if version >= 2 {
+        format!(
+            "ECHO-v2.2-SEALED-V2|{recipient_uid}|{nonce_hex}|kem={:?}|sig={:?}|aead={:?}|kdf={:?}",
+            policy.kem_algs, policy.sig_algs, policy.aead_algs, policy.kdf_algs
+        )
+    } else {
+        format!("ECHO-v2.1-SEALED|{recipient_uid}|{nonce_hex}")
+    }
+}
+
 fn build_msg_sig_transcript(
     msg_id: &str,
     sender_uid: &str,
@@ -5552,6 +5992,163 @@ fn build_msg_sig_transcript(
     body: &str,
 ) -> String {
     format!("{msg_id}|{sender_uid}|{recipient_uid}|{sent_at_ms}|{body}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_msg_sig_transcript_v4(
+    msg_id: &str,
+    sender_uid: &str,
+    sender_name: &str,
+    recipient_uid: &str,
+    is_group: bool,
+    sent_at_ms: i64,
+    body: &str,
+    disappearing_ttl_secs: u64,
+    reply_to_msg_id: Option<&str>,
+    reply_to_preview: Option<&str>,
+    attachment_name: Option<&str>,
+    attachment_mime: Option<&str>,
+    attachment_bytes: Option<&[u8]>,
+    ext_json: Option<&str>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256 + body.len());
+    out.extend_from_slice(b"ECHO-v2.2-MSG-TRANSCRIPT-V4|");
+    write_str(&mut out, msg_id);
+    write_str(&mut out, sender_uid);
+    write_str(&mut out, sender_name);
+    write_str(&mut out, recipient_uid);
+    out.push(u8::from(is_group));
+    out.extend_from_slice(&sent_at_ms.to_be_bytes());
+    write_str(&mut out, body);
+    out.extend_from_slice(&disappearing_ttl_secs.to_be_bytes());
+    write_opt_str(&mut out, reply_to_msg_id);
+    write_opt_str(&mut out, reply_to_preview);
+    write_opt_str(&mut out, attachment_name);
+    write_opt_str(&mut out, attachment_mime);
+    match attachment_bytes {
+        Some(bytes) => {
+            out.push(1);
+            out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            out.extend_from_slice(blake3::hash(bytes).as_bytes());
+        }
+        None => out.push(0),
+    }
+    write_opt_str(&mut out, ext_json);
+    out
+}
+
+fn verify_authentic_sender_sig_keys(
+    acc: &mut UnlockedAccount,
+    sender_uid: &str,
+    claimed_pks: &[ComponentSigPublicKey],
+) -> Result<(), BridgeError> {
+    if claimed_pks.is_empty() {
+        return Err(BridgeError::Crypto(echo_crypto::CryptoError::VerifyFailed(
+            "missing sender signature public keys".into(),
+        )));
+    }
+    if sender_uid == acc.meta.account_id {
+        let own_pub = acc.keypool.export_public();
+        for pk in claimed_pks {
+            let matches = own_pub
+                .sig_pks
+                .get(&pk.alg)
+                .is_some_and(|(_, own_pk)| own_pk.pk == pk.pk);
+            if !matches {
+                return Err(BridgeError::Crypto(echo_crypto::CryptoError::VerifyFailed(
+                    "self sender signature key mismatch".into(),
+                )));
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(cached) = acc.peer_sig_cache.get(sender_uid) {
+        let all_cached = claimed_pks
+            .iter()
+            .all(|pk| cached.iter().any(|c| c.alg == pk.alg && c.pk == pk.pk));
+        if all_cached {
+            return Ok(());
+        }
+    }
+
+    let (claimed_local, sender_host) = split_federated_id(sender_uid)?;
+    let info_resp = NodeRpcClient::call(
+        sender_host,
+        &WireNodeRpcRequest::FetchAccount {
+            uid: sender_uid.to_owned(),
+        },
+    )?;
+    let (peer_acc, devices) = match info_resp {
+        WireNodeRpcResponse::AccountInfo {
+            account: Some(a),
+            devices,
+            ..
+        } => (a, devices),
+        WireNodeRpcResponse::AccountInfo { account: None, .. } => {
+            return Err(BridgeError::InvalidArg(format!(
+                "claimed sender '{sender_uid}' is not registered on '{sender_host}'"
+            )));
+        }
+        other => {
+            return Err(BridgeError::Io(format!(
+                "unexpected FetchAccount response verifying sender '{sender_uid}': {other:?}"
+            )));
+        }
+    };
+    if peer_acc.status != WireAccountStatus::Active {
+        return Err(BridgeError::InvalidArg(format!(
+            "claimed sender '{sender_uid}' is not active"
+        )));
+    }
+    let peer_local = peer_acc
+        .uid
+        .split_once('@')
+        .map(|(u, _)| u)
+        .unwrap_or(peer_acc.uid.as_str());
+    if peer_local != claimed_local {
+        return Err(BridgeError::InvalidArg(
+            "claimed sender case-sensitive local UID mismatch".into(),
+        ));
+    }
+
+    let sig_alg_ids: Vec<u32> = claimed_pks.iter().map(|k| k.alg.id()).collect();
+    let mut authentic_pks: Vec<ComponentSigPublicKey> = Vec::new();
+    for dev in &devices {
+        let pk_resp = NodeRpcClient::call(
+            sender_host,
+            &WireNodeRpcRequest::FetchComponentPreKeys {
+                device_id: dev.device_id.clone(),
+                alg_ids: sig_alg_ids.clone(),
+            },
+        )?;
+        if let WireNodeRpcResponse::ComponentPreKeys { prekeys } = pk_resp {
+            for row in prekeys {
+                if let Some(alg) = SigAlg::from_id(row.alg_id) {
+                    authentic_pks.push(ComponentSigPublicKey {
+                        alg,
+                        pk: row.pubkey_bundle,
+                    });
+                }
+            }
+        }
+    }
+
+    let all_authentic = claimed_pks
+        .iter()
+        .all(|pk| authentic_pks.iter().any(|a| a.alg == pk.alg && a.pk == pk.pk));
+    if !all_authentic {
+        return Err(BridgeError::Crypto(echo_crypto::CryptoError::VerifyFailed(
+            format!("sender '{sender_uid}' signature public keys do not match registered node keys"),
+        )));
+    }
+
+    if acc.peer_sig_cache.len() >= 1024 {
+        acc.peer_sig_cache.clear();
+    }
+    acc.peer_sig_cache
+        .insert(sender_uid.to_owned(), authentic_pks);
+    Ok(())
 }
 
 /// Normalizes legacy `peer_id` fields and deduplicates conversations by canonical peer/group key,
@@ -5617,7 +6214,7 @@ fn deduplicate_conversations(acc: &mut UnlockedAccount) -> Result<(), BridgeErro
 
     acc.meta.conversations = deduped;
     if changed {
-        save_account_meta(&acc.vault_dir, &acc.meta)?;
+        save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
     }
     Ok(())
 }
@@ -5804,33 +6401,13 @@ fn deliver_sealed_to_peer(
     let (kem_ciphertexts, shared_secret) = multi_kem_encaps(policy, &recipient_kem_pks)?;
     let mut aad_nonce = [0u8; 16];
     csprng_fill(&mut aad_nonce)?;
-    let aad = format!(
-        "ECHO-v2.1-SEALED|{canonical_peer_id}|{}",
-        blake3::hash(&aad_nonce).to_hex()
-    );
+    let aad = build_outer_envelope_aad(2, canonical_peer_id, &aad_nonce, conv_policy_dto);
     let msg_key = kdf_chain_derive_32(
         &policy.kdf_algs,
         b"ECHO-v2.1-E2EE-MSG",
         shared_secret.as_bytes(),
         aad.as_bytes(),
     )?;
-
-    let transcript = build_msg_sig_transcript(
-        msg_id,
-        &acc.meta.account_id,
-        canonical_peer_id,
-        sent_at_ms,
-        text,
-    );
-    let multi_sig =
-        acc.keypool
-            .sign_transcript(policy, b"ECHO-v2.1-MSG-SIG", transcript.as_bytes())?;
-    let sender_pub = acc.keypool.export_public();
-    let sender_sig_pks: Vec<ComponentSigPublicKey> = policy
-        .sig_algs
-        .iter()
-        .filter_map(|alg| sender_pub.sig_pks.get(alg).map(|(_, pk)| pk.clone()))
-        .collect();
 
     let (att_name, att_mime, att_bytes) = match attachment {
         Some((n, m, b)) => (Some(n), Some(m), Some(b)),
@@ -5844,7 +6421,34 @@ fn deliver_sealed_to_peer(
         None => None,
     };
 
+    let transcript_v4 = build_msg_sig_transcript_v4(
+        msg_id,
+        &acc.meta.account_id,
+        &acc.meta.display_name,
+        canonical_peer_id,
+        is_group,
+        sent_at_ms,
+        text,
+        disappearing_ttl_secs,
+        reply_to_msg_id.as_deref(),
+        reply_to_preview.as_deref(),
+        att_name.as_deref(),
+        att_mime.as_deref(),
+        att_bytes.as_deref(),
+        ext_json.as_deref(),
+    );
+    let multi_sig =
+        acc.keypool
+            .sign_transcript(policy, b"ECHO-v2.2-MSG-SIG-V4", &transcript_v4)?;
+    let sender_pub = acc.keypool.export_public();
+    let sender_sig_pks: Vec<ComponentSigPublicKey> = policy
+        .sig_algs
+        .iter()
+        .filter_map(|alg| sender_pub.sig_pks.get(alg).map(|(_, pk)| pk.clone()))
+        .collect();
+
     let inner = InnerMessagePayload {
+        wire_version: 4,
         msg_id: msg_id.to_owned(),
         sender_uid: acc.meta.account_id.clone(),
         sender_name: acc.meta.display_name.clone(),
@@ -5870,6 +6474,7 @@ fn deliver_sealed_to_peer(
     let inner_bytes = Zeroizing::new(inner.encode());
     let aead_ciphertext = cascaded_aead_seal(policy, &msg_key, aad.as_bytes(), &inner_bytes)?;
     let envelope = WireSealedEnvelope {
+        version: 2,
         policy: conv_policy_dto.clone(),
         kem_ciphertexts,
         aad_nonce,
@@ -5901,7 +6506,7 @@ fn resolve_or_create_incoming_conv(
     env_policy: &BridgeMultiSelectPolicy,
     disappearing_ttl_secs: u64,
     sent_at_ms: i64,
-) -> String {
+) -> (String, bool) {
     if is_group {
         if let Some(ref gid) = ext.group_id {
             let gid_lower = gid.to_ascii_lowercase();
@@ -5911,7 +6516,7 @@ fn resolve_or_create_incoming_conv(
                 .iter()
                 .find(|c| c.is_group && c.peer_id.to_ascii_lowercase() == gid_lower)
             {
-                return existing.id.clone();
+                return (existing.id.clone(), true);
             }
             let new_id = format!("grp-{}", Uuid::now_v7());
             let mut members = ext.group_members.clone();
@@ -5943,7 +6548,7 @@ fn resolve_or_create_incoming_conv(
                 group_relay_enabled: true,
                 crypto_policy: env_policy.clone(),
             });
-            return new_id;
+            return (new_id, false);
         }
     }
 
@@ -5955,7 +6560,7 @@ fn resolve_or_create_incoming_conv(
         if existing.peer_id.is_empty() {
             existing.peer_id = sender_uid.to_owned();
         }
-        return existing.id.clone();
+        return (existing.id.clone(), true);
     }
 
     let new_id = format!("dm-{}", Uuid::now_v7());
@@ -5979,7 +6584,7 @@ fn resolve_or_create_incoming_conv(
         group_relay_enabled: true,
         crypto_policy: env_policy.clone(),
     });
-    new_id
+    (new_id, false)
 }
 
 fn default_wasm_mods() -> Vec<InstalledWasmMod> {

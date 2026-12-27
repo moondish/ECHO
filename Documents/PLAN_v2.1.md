@@ -1,6 +1,9 @@
 # ECHO v2.1 全栈架构与实施计划
 
-> **文档版本**：v2.1（2026-12）｜ **适用分支**：`main` ｜ **客户端**：`apps/echo_flutter`（纯 Flutter + `flutter_miuix` + `dart:ffi` 直连 Rust `libecho_bridge`）。
+> **文档版本**：v2.1（2026-12，**已冻结为 v2.1 基线文档**）｜ **适用分支**：`main` ｜ **客户端**：`apps/echo_flutter`（纯 Flutter + `flutter_miuix` + `dart:ffi` 直连 Rust `libecho_bridge`）。
+>
+> **版本说明**：本文档记录 `WP-0 ~ WP-11` 的 v2.1 架构与实施历史，后续不再追加新计划。v2.2 的缺陷清零与新功能请见 [PLAN_v2.2.md](./PLAN_v2.2.md)，全部文档入口见 [OVERVIEW.md](./OVERVIEW.md)。
+> 注：文中凡提到 `flutter_rust_bridge`（FRB）之处，当前生产实现均已落地为零代码生成的 `dart:ffi` Worker Isolate 直连（见 `apps/echo_flutter/lib/infrastructure/frb_bridge_api.dart`）。
 
 ---
 

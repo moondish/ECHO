@@ -1,11 +1,12 @@
 //! C-ABI exports for `libecho_storage` (guarded by [`echo_ffi_guard!`], generational handles).
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use echo_ffi_abi::{
     echo_default_vec_free, echo_ffi_guard, EchoByteView, EchoHandle, EchoLibInfo, EchoOwnedBytes,
     EchoStatus, ECHO_ABI_VERSION,
 };
+use zeroize::Zeroize;
 
 use crate::vault::{SqlCipherVault, StoredMessage};
 
@@ -19,13 +20,29 @@ pub const STORAGE_CAPABILITIES: u64 = 0b1_1111;
 
 struct VaultSlot {
     generation: u32,
-    vault: Option<SqlCipherVault>,
+    vault: Option<Arc<SqlCipherVault>>,
 }
 
 static VAULTS: OnceLock<Mutex<Vec<VaultSlot>>> = OnceLock::new();
 
 fn vaults() -> &'static Mutex<Vec<VaultSlot>> {
     VAULTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn clone_vault_handle(handle: EchoHandle) -> Result<Arc<SqlCipherVault>, EchoStatus> {
+    if handle.is_invalid() {
+        return Err(EchoStatus::ErrInvalidHandle);
+    }
+    let Ok(guard) = vaults().lock() else {
+        return Err(EchoStatus::ErrInternalPanic);
+    };
+    let Some(slot) = guard.get(handle.slot() as usize) else {
+        return Err(EchoStatus::ErrInvalidHandle);
+    };
+    if slot.generation != handle.generation() {
+        return Err(EchoStatus::ErrInvalidHandle);
+    }
+    slot.vault.as_ref().cloned().ok_or(EchoStatus::ErrInvalidHandle)
 }
 
 /// Returns ABI metadata for `libecho_storage`.
@@ -71,12 +88,14 @@ pub unsafe extern "C" fn echo_storage_open_vault(
         let Ok(path_str) = core::str::from_utf8(path_b) else {
             return EchoStatus::ErrInvalidArg;
         };
-        let Ok(key_arr): Result<[u8; 32], _> = key_b.try_into() else {
+        let Ok(mut key_arr): Result<[u8; 32], _> = key_b.try_into() else {
             return EchoStatus::ErrInvalidArg;
         };
 
-        let vault = match SqlCipherVault::open(path_str, &key_arr, reader_count as usize) {
-            Ok(v) => v,
+        let open_res = SqlCipherVault::open(path_str, &key_arr, reader_count as usize);
+        key_arr.zeroize();
+        let vault = match open_res {
+            Ok(v) => Arc::new(v),
             Err(e) => return EchoStatus::from(&e),
         };
 
@@ -104,7 +123,8 @@ pub unsafe extern "C" fn echo_storage_open_vault(
     })
 }
 
-/// Inserts a JSON-encoded [`StoredMessage`] into the vault at `handle`.
+/// Inserts a JSON-encoded [`StoredMessage`] into the vault at `handle` without holding the global
+/// handle-table lock across SQLite I/O.
 ///
 /// # Safety
 /// `msg_json` must be a valid readable view.
@@ -114,9 +134,6 @@ pub unsafe extern "C" fn echo_storage_insert_message(
     msg_json: EchoByteView,
 ) -> EchoStatus {
     echo_ffi_guard!({
-        if handle.is_invalid() {
-            return EchoStatus::ErrInvalidHandle;
-        }
         // SAFETY: Caller guarantees valid view.
         let Ok(raw) = (unsafe { msg_json.as_slice() }) else {
             return EchoStatus::ErrInvalidArg;
@@ -124,17 +141,9 @@ pub unsafe extern "C" fn echo_storage_insert_message(
         let Ok(msg) = serde_json::from_slice::<StoredMessage>(raw) else {
             return EchoStatus::ErrInvalidArg;
         };
-        let Ok(guard) = vaults().lock() else {
-            return EchoStatus::ErrInternalPanic;
-        };
-        let Some(slot) = guard.get(handle.slot() as usize) else {
-            return EchoStatus::ErrInvalidHandle;
-        };
-        if slot.generation != handle.generation() {
-            return EchoStatus::ErrInvalidHandle;
-        }
-        let Some(ref vault) = slot.vault else {
-            return EchoStatus::ErrInvalidHandle;
+        let vault = match clone_vault_handle(handle) {
+            Ok(v) => v,
+            Err(st) => return st,
         };
         match vault.insert_message(msg) {
             Ok(_) => EchoStatus::Ok,
@@ -143,7 +152,7 @@ pub unsafe extern "C" fn echo_storage_insert_message(
     })
 }
 
-/// Runs FTS5 full-text search on `handle` and returns JSON `Vec<SearchHit>`.
+/// Runs FTS5 full-text search on `handle` using the WAL reader pool concurrently and returns JSON `Vec<SearchHit>`.
 ///
 /// # Safety
 /// `query_utf8` must be readable; `out_hits_json` must be writable.
@@ -155,9 +164,6 @@ pub unsafe extern "C" fn echo_storage_search_fts(
     out_hits_json: *mut EchoOwnedBytes,
 ) -> EchoStatus {
     echo_ffi_guard!({
-        if handle.is_invalid() {
-            return EchoStatus::ErrInvalidHandle;
-        }
         if out_hits_json.is_null() {
             return EchoStatus::ErrInvalidArg;
         }
@@ -168,17 +174,9 @@ pub unsafe extern "C" fn echo_storage_search_fts(
         let Ok(q_str) = core::str::from_utf8(q_bytes) else {
             return EchoStatus::ErrInvalidArg;
         };
-        let Ok(guard) = vaults().lock() else {
-            return EchoStatus::ErrInternalPanic;
-        };
-        let Some(slot) = guard.get(handle.slot() as usize) else {
-            return EchoStatus::ErrInvalidHandle;
-        };
-        if slot.generation != handle.generation() {
-            return EchoStatus::ErrInvalidHandle;
-        }
-        let Some(ref vault) = slot.vault else {
-            return EchoStatus::ErrInvalidHandle;
+        let vault = match clone_vault_handle(handle) {
+            Ok(v) => v,
+            Err(st) => return st,
         };
         let hits = match vault.search_fts(q_str, limit as usize) {
             Ok(h) => h,
@@ -202,17 +200,20 @@ pub extern "C" fn echo_storage_close_vault(handle: EchoHandle) -> EchoStatus {
         if handle.is_invalid() {
             return EchoStatus::ErrInvalidHandle;
         }
-        let Ok(mut guard) = vaults().lock() else {
-            return EchoStatus::ErrInternalPanic;
+        let dropped = {
+            let Ok(mut guard) = vaults().lock() else {
+                return EchoStatus::ErrInternalPanic;
+            };
+            let Some(slot) = guard.get_mut(handle.slot() as usize) else {
+                return EchoStatus::ErrInvalidHandle;
+            };
+            if slot.generation != handle.generation() || slot.vault.is_none() {
+                return EchoStatus::ErrInvalidHandle;
+            }
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.vault.take()
         };
-        let Some(slot) = guard.get_mut(handle.slot() as usize) else {
-            return EchoStatus::ErrInvalidHandle;
-        };
-        if slot.generation != handle.generation() || slot.vault.is_none() {
-            return EchoStatus::ErrInvalidHandle;
-        }
-        slot.vault = None;
-        slot.generation = slot.generation.wrapping_add(1).max(1);
+        drop(dropped);
         EchoStatus::Ok
     })
 }

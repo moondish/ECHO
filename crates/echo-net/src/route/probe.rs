@@ -1,5 +1,5 @@
 //! Network environment probing (`NetEnvProbe`) and live runtime profile (`NetEnv`)
-//! for WP-9A Adaptive Overlay Routing (`PLAN.md` §7.3.1, §7.4.3).
+//! for WP-9A Adaptive Overlay Routing (`PLAN_v2.1.md` §7.3.1, §7.4.3).
 
 use std::collections::BTreeMap;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -69,7 +69,7 @@ impl NeighborLinkMetric {
     }
 }
 
-/// Complete network environment profile produced by [`NetEnvProbe`] (`PLAN.md` §7.3.1).
+/// Complete network environment profile produced by [`NetEnvProbe`] (`PLAN_v2.1.md` §7.3.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetEnv {
     /// Detected NAT / reachability class from public STUN probing.

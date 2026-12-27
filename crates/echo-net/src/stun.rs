@@ -7,7 +7,7 @@ use tokio::net::UdpSocket;
 
 use crate::error::NetError;
 
-/// Default public STUN server pool (`PLAN.md` §4.2, customizable by user).
+/// Default public STUN server pool (`PLAN_v2.1.md` §4.2, customizable by user).
 pub const DEFAULT_PUBLIC_STUN_POOL: [&str; 3] = [
     "stun.cloudflare.com:3478",
     "stun.l.google.com:19302",

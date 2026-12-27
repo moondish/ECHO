@@ -14,7 +14,7 @@ use echo_crypto::ratchet::PreKeyBundle;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
-/// TTL for ephemeral in-memory email OTP challenges (5 minutes per `PLAN.md` §3.2).
+/// TTL for ephemeral in-memory email OTP challenges (5 minutes per `PLAN_v2.1.md` §3.2).
 pub const EMAIL_OTP_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// Errors returned by `echo-server` subsystems.
@@ -50,7 +50,7 @@ struct OtpEntry {
     expires_at_ms: u64,
 }
 
-/// Zero-retention in-memory email OTP anti-abuse store (`PLAN.md` §3.2).
+/// Zero-retention in-memory email OTP anti-abuse store (`PLAN_v2.1.md` §3.2).
 ///
 /// - Never persists emails to disk or logs.
 /// - Keys entries solely by `BLAKE3-keyed(ephemeral_boot_secret, canonical_email)`.

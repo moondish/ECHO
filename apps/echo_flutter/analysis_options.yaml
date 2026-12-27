@@ -28,7 +28,7 @@ linter:
     - unawaited_futures
     - use_super_parameters
 
-# Security policy enforced in CI & review (PLAN.md §11.2 / DEVELOPMENT.md §5.1):
+# Security policy enforced in CI & review (PLAN_v2.1.md §11.2 / DEVELOPMENT.md §5.1):
 # - lib/ MUST NOT import dart:io HttpClient/Socket/RawDatagramSocket, package:http, or package:dio.
 # - lib/ MUST NOT persist keys, tokens, mnemonics, or message plaintext to shared_preferences or plain files.
 # - presentation/ MUST NOT import infrastructure/bridge directly (only via application/EchoApi).

@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use ed25519_dalek::{Signature as EdSig, Signer as EdSigner, SigningKey, Verifier as EdVerifier, VerifyingKey};
+use ed25519_dalek::{Signature as EdSig, Signer as EdSigner, SigningKey, VerifyingKey};
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips203::{ml_kem_1024, ml_kem_512, ml_kem_768};
 use fips204::traits::{SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier};
@@ -105,7 +105,11 @@ pub fn hybrid_kem_encaps(
     let eph_sk = X25519Secret::from(*eph_seed);
     let classical_ct = X25519Public::from(&eph_sk).to_bytes();
     let peer_c_pk = X25519Public::from(recipient_pk.classical_pk);
-    let ss_classical = Zeroizing::new(eph_sk.diffie_hellman(&peer_c_pk).to_bytes());
+    let shared = eph_sk.diffie_hellman(&peer_c_pk);
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidArg("non-contributory X25519 public key".into()));
+    }
+    let ss_classical = Zeroizing::new(shared.to_bytes());
 
     let (ss_pq, pq_ct) = match recipient_pk.pq_algo {
         PqKem::MlKem512 => {
@@ -164,21 +168,24 @@ pub fn hybrid_kem_decaps(
     ct: &HybridKemCiphertext,
 ) -> Result<SecretBytes32, CryptoError> {
     let eph_pk = X25519Public::from(ct.classical_ct);
-    let ss_classical = Zeroizing::new(keypair.classical_sk.diffie_hellman(&eph_pk).to_bytes());
+    let shared = keypair.classical_sk.diffie_hellman(&eph_pk);
+    if !shared.was_contributory() {
+        return Err(CryptoError::VerifyFailed("non-contributory X25519 ciphertext".into()));
+    }
+    let ss_classical = Zeroizing::new(shared.to_bytes());
 
     let ss_pq = match keypair.public.pq_algo {
         PqKem::MlKem512 => {
-            let dk_arr: [u8; ml_kem_512::DK_LEN] = keypair
-                .pq_sk
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-512 dk".into()))?;
+            let dk_arr = Zeroizing::new(
+                <[u8; ml_kem_512::DK_LEN]>::try_from(keypair.pq_sk.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-512 dk".into()))?,
+            );
             let ct_arr: [u8; ml_kem_512::CT_LEN] = ct
                 .pq_ct
                 .as_slice()
                 .try_into()
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-512 ct len".into()))?;
-            let dk = ml_kem_512::DecapsKey::try_from_bytes(dk_arr)
+            let dk = ml_kem_512::DecapsKey::try_from_bytes(*dk_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-512 dk".into()))?;
             let ct_obj = ml_kem_512::CipherText::try_from_bytes(ct_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-512 ct".into()))?;
@@ -188,17 +195,16 @@ pub fn hybrid_kem_decaps(
             Zeroizing::new(ss.into_bytes().to_vec())
         }
         PqKem::MlKem768 => {
-            let dk_arr: [u8; ml_kem_768::DK_LEN] = keypair
-                .pq_sk
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-768 dk".into()))?;
+            let dk_arr = Zeroizing::new(
+                <[u8; ml_kem_768::DK_LEN]>::try_from(keypair.pq_sk.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-768 dk".into()))?,
+            );
             let ct_arr: [u8; ml_kem_768::CT_LEN] = ct
                 .pq_ct
                 .as_slice()
                 .try_into()
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-768 ct len".into()))?;
-            let dk = ml_kem_768::DecapsKey::try_from_bytes(dk_arr)
+            let dk = ml_kem_768::DecapsKey::try_from_bytes(*dk_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-768 dk".into()))?;
             let ct_obj = ml_kem_768::CipherText::try_from_bytes(ct_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-768 ct".into()))?;
@@ -208,17 +214,16 @@ pub fn hybrid_kem_decaps(
             Zeroizing::new(ss.into_bytes().to_vec())
         }
         PqKem::MlKem1024 => {
-            let dk_arr: [u8; ml_kem_1024::DK_LEN] = keypair
-                .pq_sk
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-1024 dk".into()))?;
+            let dk_arr = Zeroizing::new(
+                <[u8; ml_kem_1024::DK_LEN]>::try_from(keypair.pq_sk.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-KEM-1024 dk".into()))?,
+            );
             let ct_arr: [u8; ml_kem_1024::CT_LEN] = ct
                 .pq_ct
                 .as_slice()
                 .try_into()
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-1024 ct len".into()))?;
-            let dk = ml_kem_1024::DecapsKey::try_from_bytes(dk_arr)
+            let dk = ml_kem_1024::DecapsKey::try_from_bytes(*dk_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-1024 dk".into()))?;
             let ct_obj = ml_kem_1024::CipherText::try_from_bytes(ct_arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-KEM-1024 ct".into()))?;
@@ -232,7 +237,7 @@ pub fn hybrid_kem_decaps(
     combine_kem_secrets(suite, &*ss_classical, &ss_pq, ct, &keypair.public)
 }
 
-/// IND-CCA2 KEM Combiner per `PLAN.md` §2.2:
+/// IND-CCA2 KEM Combiner per `PLAN_v2.1.md` §2.2:
 /// `KDF("ECHO-v2-KEM-COMBINER", len_prefix(ss_c) || len_prefix(ss_pq), policy_hash || ct_c || pk_c || ct_pq || pk_pq)`.
 fn combine_kem_secrets(
     suite: &ResolvedSuite,
@@ -361,36 +366,33 @@ pub fn hybrid_sig_sign(
 
     let pq_sig = match keypair.public.pq_algo {
         PqSig::MlDsa44 => {
-            let arr: [u8; ml_dsa_44::SK_LEN] = keypair
-                .pq_sk
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-44 sk".into()))?;
-            let sk = ml_dsa_44::PrivateKey::try_from_bytes(arr)
+            let arr = Zeroizing::new(
+                <[u8; ml_dsa_44::SK_LEN]>::try_from(keypair.pq_sk.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-44 sk".into()))?,
+            );
+            let sk = ml_dsa_44::PrivateKey::try_from_bytes(*arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-DSA-44 sk".into()))?;
             sk.try_sign(&transcript, b"ECHO-v2")
                 .map_err(|_| CryptoError::VerifyFailed("ML-DSA-44 sign failed".into()))?
                 .to_vec()
         }
         PqSig::MlDsa65 => {
-            let arr: [u8; ml_dsa_65::SK_LEN] = keypair
-                .pq_sk
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-65 sk".into()))?;
-            let sk = ml_dsa_65::PrivateKey::try_from_bytes(arr)
+            let arr = Zeroizing::new(
+                <[u8; ml_dsa_65::SK_LEN]>::try_from(keypair.pq_sk.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-65 sk".into()))?,
+            );
+            let sk = ml_dsa_65::PrivateKey::try_from_bytes(*arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-DSA-65 sk".into()))?;
             sk.try_sign(&transcript, b"ECHO-v2")
                 .map_err(|_| CryptoError::VerifyFailed("ML-DSA-65 sign failed".into()))?
                 .to_vec()
         }
         PqSig::MlDsa87 => {
-            let arr: [u8; ml_dsa_87::SK_LEN] = keypair
-                .pq_sk
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-87 sk".into()))?;
-            let sk = ml_dsa_87::PrivateKey::try_from_bytes(arr)
+            let arr = Zeroizing::new(
+                <[u8; ml_dsa_87::SK_LEN]>::try_from(keypair.pq_sk.as_slice())
+                    .map_err(|_| CryptoError::InvalidArg("corrupt ML-DSA-87 sk".into()))?,
+            );
+            let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr)
                 .map_err(|_| CryptoError::InvalidArg("invalid ML-DSA-87 sk".into()))?;
             sk.try_sign(&transcript, b"ECHO-v2")
                 .map_err(|_| CryptoError::VerifyFailed("ML-DSA-87 sign failed".into()))?
@@ -424,7 +426,7 @@ pub fn hybrid_sig_verify(
         .try_into()
         .map_err(|_| CryptoError::VerifyFailed("invalid Ed25519 sig len".into()))?;
     let c_sig = EdSig::from_bytes(&c_sig_arr);
-    vk.verify(&transcript, &c_sig)
+    vk.verify_strict(&transcript, &c_sig)
         .map_err(|_| CryptoError::VerifyFailed("Ed25519 signature verification failed".into()))?;
 
     // 2. Post-Quantum ML-DSA verification

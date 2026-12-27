@@ -26,7 +26,7 @@ enum ChatWallpaperKind {
   mesh,
 }
 
-/// Persisted non-secret UI preferences (`PLAN.md` §11.2 allows UI preferences only;
+/// Persisted non-secret UI preferences (`PLAN_v2.1.md` §11.2 allows UI preferences only;
 /// keys, tokens, mnemonics, and message plaintext are strictly forbidden here).
 @immutable
 class UiPreferences {

@@ -2,7 +2,7 @@
 
 本文档定义 **ECHO v2.1** 的线上协议细节：传输帧格式（`EchoFrameV2`）、抗量子混合握手、账号认证消息、NAT 打洞与心跳、**v2.1 新增的自适应覆盖网路由协议（Mesh / Tree / Hybrid）** 以及加密离线信箱协议。
 
-> 架构总览与设计动机见 [PLAN.md](./PLAN.md)；本文只写"线上怎么传、字段是什么、收到后怎么处理"。
+> 架构总览与设计动机见 [PLAN_v2.1.md](./PLAN_v2.1.md)；本文只写"线上怎么传、字段是什么、收到后怎么处理"。
 
 ---
 
@@ -181,7 +181,7 @@ sequenceDiagram
 - **三级密钥**：`AccountRootKey` → `VaultMasterKey`（密码 + 24 词助记词经 `Argon2id(m=64MiB, t=3, p=4)` + CSPRNG Salt 派生）→ `DeviceKeyBundle`（每设备 `UUIDv7` + PreKey 池）。
 - **零知识登录（OPAQUE, RFC 9807）**：口令永不离开本地，服务端只存 OPAQUE 记录。
 - **扫码接入**：临时混合公钥二维码 → P2P 加密通道 + 4 位 SAS 码核对 → 签发 `DeviceCertificate` → 加密流式直传历史。
-- 完整时序图见 [PLAN.md §5](./PLAN.md#5-账号体系注册与验证流程)。
+- 完整时序图见 [PLAN_v2.1.md §5](./PLAN_v2.1.md#5-账号体系注册与验证流程)。
 
 ---
 
@@ -234,7 +234,7 @@ sequenceDiagram
 
 ## 5. 自适应覆盖网路由协议（v2.1 新增）
 
-> 实现位置：`crates/echo-net/src/route/`（`probe.rs` / `policy.rs` / `mesh.rs` / `tree.rs` / `cluster.rs`）。设计原理与拓扑选择决策见 [PLAN.md §7.4](./PLAN.md#74-自适应覆盖网路由网状多跳--树状--混合拓扑)。
+> 实现位置：`crates/echo-net/src/route/`（`probe.rs` / `policy.rs` / `mesh.rs` / `tree.rs` / `cluster.rs`）。设计原理与拓扑选择决策见 [PLAN_v2.1.md §7.4](./PLAN_v2.1.md#74-自适应覆盖网路由网状多跳--树状--混合拓扑)。
 
 ### 5.1 分层模型（类比以太网 + IP）
 

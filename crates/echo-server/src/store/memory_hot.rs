@@ -26,7 +26,7 @@ struct RateBucket {
     count: u32,
 }
 
-/// In-memory TTL hot-data store for lightweight single-instance deployments (`PLAN.md` §6.5).
+/// In-memory TTL hot-data store for lightweight single-instance deployments (`PLAN_v2.1.md` §6.5).
 pub struct MemoryHotStore {
     ephemeral: Mutex<HashMap<String, TtlEntry>>,
     cache: Mutex<HashMap<String, TtlEntry>>,
@@ -167,6 +167,9 @@ impl HotStore for MemoryHotStore {
             .map_err(|_| ServerError::Storage("rate limit lock poisoned".into()))?;
         let now = Instant::now();
         let window = Duration::from_secs(window_secs.max(1));
+        if map.len() >= 4096 {
+            map.retain(|_, b| now.duration_since(b.window_start) < Duration::from_secs(3600));
+        }
         let full_key = format!("rl:{scope}:{key}");
         let bucket = map.entry(full_key).or_insert(RateBucket {
             window_start: now,

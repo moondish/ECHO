@@ -71,6 +71,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _customHexCtrl.dispose();
     _customThemeJsonCtrl.dispose();
     _langPackJsonCtrl.dispose();
+    _backupPassCtrl.clear();
     _backupPassCtrl.dispose();
     super.dispose();
   }
@@ -997,6 +998,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 passphrase: pass,
                               );
                           ref.invalidate(securityAuditProvider);
+                          _backupPassCtrl.clear();
                           if (!mounted) return;
                           setState(() {
                             _backupFeedback =
@@ -1004,6 +1006,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             _backupFeedbackIsError = false;
                           });
                         } on Object catch (e) {
+                          _backupPassCtrl.clear();
                           if (!mounted) return;
                           setState(() {
                             _backupFeedback = e.toString();
@@ -1028,12 +1031,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               );
                           ref.invalidate(conversationsProvider);
                           ref.invalidate(securityAuditProvider);
+                          _backupPassCtrl.clear();
                           if (!mounted) return;
                           setState(() {
                             _backupFeedback = s.t('settings.backupImported', {'count': count});
                             _backupFeedbackIsError = false;
                           });
                         } on Object catch (e) {
+                          _backupPassCtrl.clear();
                           if (!mounted) return;
                           setState(() {
                             _backupFeedback = e.toString();

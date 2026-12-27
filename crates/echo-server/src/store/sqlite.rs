@@ -1,4 +1,4 @@
-//! Lightweight SQLite WAL persistence backend (WP-8A, `PLAN.md` §6.3–§6.4).
+//! Lightweight SQLite WAL persistence backend (WP-8A, `PLAN_v2.1.md` §6.3–§6.4).
 //!
 //! Architecture:
 //! - `1 Writer (Mutex<Connection>) + N Readers (Vec<Mutex<Connection>>)` pool in WAL mode
@@ -51,7 +51,7 @@ pub enum GroupCommitOp {
 }
 
 /// Coalesced write batch committed inside a single SQLite `BEGIN IMMEDIATE` transaction
-/// (`PLAN.md` §6.3: group commit `10 ms` / `200 ops`).
+/// (`PLAN_v2.1.md` §6.3: group commit `10 ms` / `200 ops`).
 #[derive(Debug, Default, Clone)]
 pub struct GroupCommitBatch {
     ops: Vec<GroupCommitOp>,
@@ -782,6 +782,46 @@ impl ServerStore for SqliteStore {
         })
     }
 
+    fn get_device_uid(&self, device_id: &str) -> Result<Option<String>, ServerError> {
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT d.uid FROM devices d
+                 LEFT JOIN device_revocations r ON r.device_id = d.device_id
+                 WHERE d.device_id = ?1 AND r.device_id IS NULL",
+                params![device_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| ServerError::Storage(format!("get_device_uid failed: {e}")))
+        })
+    }
+
+    fn purge_expired(&self, now_ms: u64) -> Result<usize, ServerError> {
+        let now_i64 = to_i64(now_ms, "purge_expired.now_ms")?;
+        let mut conn = self
+            .writer
+            .lock()
+            .map_err(|_| ServerError::Storage("sqlite writer lock poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| ServerError::Storage(format!("begin purge_expired tx failed: {e}")))?;
+        let purged_envs = tx
+            .execute(
+                "DELETE FROM mailbox_envelopes WHERE expire_at <= ?1",
+                params![now_i64],
+            )
+            .map_err(|e| ServerError::Storage(format!("purge expired envelopes failed: {e}")))?;
+        let purged_tokens = tx
+            .execute(
+                "DELETE FROM session_tokens WHERE expires_at <= ?1",
+                params![now_i64],
+            )
+            .map_err(|e| ServerError::Storage(format!("purge expired tokens failed: {e}")))?;
+        tx.commit()
+            .map_err(|e| ServerError::Storage(format!("commit purge_expired tx failed: {e}")))?;
+        Ok(purged_envs.saturating_add(purged_tokens))
+    }
+
     fn revoke_device(&self, revocation: DeviceRevocationRecord) -> Result<(), ServerError> {
         let mut conn = self
             .writer
@@ -1018,7 +1058,7 @@ impl ServerStore for SqliteStore {
             let stored_hash = bytes_to_32(stored_bytes, "session_tokens.token_hash")?;
             let expires_at = from_i64(expires_at_i64, "session_tokens.expires_at")?;
 
-            // Constant-time comparison per PLAN.md §6.4 & §11.2.
+            // Constant-time comparison per PLAN_v2.1.md §6.4 & §11.2.
             if !bool::from(stored_hash.ct_eq(presented_token_hash)) {
                 return Ok(None);
             }
@@ -1049,10 +1089,41 @@ impl ServerStore for SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| ServerError::Storage(format!("begin authorize cap tx failed: {e}")))?;
 
+        let existing_uid: Option<String> = tx
+            .query_row(
+                "SELECT uid FROM mailbox_queues WHERE queue_id = ?1",
+                params![queue_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ServerError::Storage(format!("check mailbox_queue owner failed: {e}")))?;
+        if let Some(ref owner) = existing_uid {
+            if !owner.is_empty() && !uid.is_empty() && owner != uid {
+                return Err(ServerError::Unauthorized(
+                    "mailbox queue belongs to a different account".into(),
+                ));
+            }
+        }
+
+        let cap_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM mailbox_capabilities WHERE queue_id = ?1",
+                params![queue_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| ServerError::Storage(format!("count mailbox_capabilities failed: {e}")))?;
+        if cap_count >= 128 {
+            return Err(ServerError::QuotaExceeded(
+                "mailbox capability limit (128) exceeded for queue".into(),
+            ));
+        }
+
         tx.execute(
             "INSERT INTO mailbox_queues (queue_id, uid, next_seq, updated_at)
              VALUES (?1, ?2, 1, ?3)
-             ON CONFLICT(queue_id) DO UPDATE SET updated_at = excluded.updated_at",
+             ON CONFLICT(queue_id) DO UPDATE SET
+                 uid = CASE WHEN mailbox_queues.uid = '' THEN excluded.uid ELSE mailbox_queues.uid END,
+                 updated_at = excluded.updated_at",
             params![queue_id, uid, to_i64(now, "mailbox_queues.updated_at")?],
         )
         .map_err(|e| ServerError::Storage(format!("upsert mailbox_queue failed: {e}")))?;
@@ -1158,6 +1229,20 @@ impl ServerStore for SqliteStore {
             return from_i64(seq_i64, "mailbox_envelopes.mailbox_seq");
         }
 
+        let now = current_unix_ms();
+        let queued_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM mailbox_envelopes WHERE queue_id = ?1 AND expire_at > ?2",
+                params![queue_id, to_i64(now, "mailbox_envelopes.now")?],
+                |r| r.get(0),
+            )
+            .map_err(|e| ServerError::Storage(format!("count mailbox_envelopes failed: {e}")))?;
+        if queued_count >= 20_000 {
+            return Err(ServerError::QuotaExceeded(
+                "mailbox queue envelope quota (20000) exceeded".into(),
+            ));
+        }
+
         let next_seq_i64: i64 = tx
             .query_row(
                 "SELECT next_seq FROM mailbox_queues WHERE queue_id = ?1",
@@ -1167,7 +1252,6 @@ impl ServerStore for SqliteStore {
             .map_err(|e| ServerError::Storage(format!("read mailbox next_seq failed: {e}")))?;
         let seq = from_i64(next_seq_i64, "mailbox_queues.next_seq")?;
         let new_next_seq = seq.saturating_add(1);
-        let now = current_unix_ms();
 
         tx.execute(
             "UPDATE mailbox_queues SET next_seq = ?1, updated_at = ?2 WHERE queue_id = ?3",
@@ -1202,18 +1286,25 @@ impl ServerStore for SqliteStore {
         queue_id: &[u8],
         after_seq: u64,
     ) -> Result<Vec<MailboxEnvelopeRecord>, ServerError> {
+        let now = current_unix_ms();
         self.with_reader(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT queue_id, envelope_id, mailbox_seq, outer_ciphertext, expire_at
                      FROM mailbox_envelopes
-                     WHERE queue_id = ?1 AND mailbox_seq > ?2
+                     WHERE queue_id = ?1 AND mailbox_seq > ?2 AND expire_at > ?3
                      ORDER BY mailbox_seq ASC",
                 )
                 .map_err(|e| ServerError::Storage(format!("prepare mailbox_fetch failed: {e}")))?;
 
             let rows = stmt
-                .query_map(params![queue_id, to_i64(after_seq, "after_seq")?], |r| {
+                .query_map(
+                    params![
+                        queue_id,
+                        to_i64(after_seq, "after_seq")?,
+                        to_i64(now, "mailbox_fetch.now")?,
+                    ],
+                    |r| {
                     Ok((
                         r.get::<_, Vec<u8>>(0)?,
                         r.get::<_, Vec<u8>>(1)?,

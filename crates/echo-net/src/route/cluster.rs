@@ -1,6 +1,6 @@
 //! Cluster formation, Gateway (GW) / Backup Gateway (BGW) election, intra-cluster switching,
 //! inter-cluster backbone selection, and fast GW->BGW failover (`ClusterManager`, WP-9D,
-//! `PLAN.md` §7.4.2, `CPHelp.md` §5.6).
+//! `PLAN_v2.1.md` §7.4.2, `CPHelp.md` §5.6).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};

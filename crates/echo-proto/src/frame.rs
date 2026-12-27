@@ -247,6 +247,9 @@ impl EchoFrameV2 {
     }
 }
 
+/// Maximum Zstd decoder window log (`2^21 = 2 MiB`) to prevent 128 MiB window-allocation bombs.
+const ZSTD_MAX_WINDOW_LOG: u32 = 21;
+
 /// Decompresses `input` while strictly bounding output to `max_decompressed_size` bytes.
 fn decompress_bounded(
     input: &[u8],
@@ -256,8 +259,11 @@ fn decompress_bounded(
     match algo {
         CompressionAlgo::None => Ok(Bytes::copy_from_slice(input)),
         CompressionAlgo::Zstd => {
-            let decoder =
-                zstd::stream::read::Decoder::new(input).map_err(|e| ProtoError::Codec(e.to_string()))?;
+            let mut decoder = zstd::stream::read::Decoder::new(input)
+                .map_err(|e| ProtoError::Codec(e.to_string()))?;
+            decoder
+                .window_log_max(ZSTD_MAX_WINDOW_LOG)
+                .map_err(|e| ProtoError::Codec(e.to_string()))?;
             let mut limited = decoder.take((max_decompressed_size as u64) + 1);
             let mut out = Vec::new();
             limited
@@ -276,6 +282,14 @@ fn decompress_bounded(
             }
             let declared_len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
             if declared_len > max_decompressed_size {
+                return Err(ProtoError::DecompressionBomb {
+                    limit: max_decompressed_size,
+                });
+            }
+            // Guard against pre-allocation amplification on tiny bogus frames (`lz4` max theoretical
+            // expansion ratio per byte is ~255x).
+            let max_plausible = input.len().saturating_sub(4).saturating_mul(256).max(4096);
+            if declared_len > max_plausible {
                 return Err(ProtoError::DecompressionBomb {
                     limit: max_decompressed_size,
                 });

@@ -1,4 +1,4 @@
-//! ECHO v2.1 Adaptive Overlay Routing Layer (`PLAN.md` §7.4, `CPHelp.md` §5).
+//! ECHO v2.1 Adaptive Overlay Routing Layer (`PLAN_v2.1.md` §7.4, `CPHelp.md` §5).
 //!
 //! Organizes the overlay network into five cooperating modules:
 //! - [`probe`]: Network environment probing (`NetEnvProbe`, `NetEnv`)
@@ -48,7 +48,7 @@ pub use tree::{
 /// Default per-neighbor routing control frame rate limit (`CPHelp.md` §5.2: `<= 20 msg/s`).
 pub const DEFAULT_ROUTE_CTRL_RATE_LIMIT_PER_SEC: u32 = 20;
 
-/// User-facing link status badge displayed in the chat header (`PLAN.md` §3.6, `CPHelp.md` §5.7).
+/// User-facing link status badge displayed in the chat header (`PLAN_v2.1.md` §3.6, `CPHelp.md` §5.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LinkBadge {
     /// Direct 1-hop QUIC link (`⚡ 直连`).
@@ -142,7 +142,7 @@ impl LinkLayer for InMemoryLinkLayer {
     }
 }
 
-/// Trust-domain membership filter (`PLAN.md` §7.4.6, `CPHelp.md` §5.2).
+/// Trust-domain membership filter (`PLAN_v2.1.md` §7.4.6, `CPHelp.md` §5.2).
 ///
 /// Only friends, same-group members, own devices, and explicitly opted-in public volunteer
 /// nodes with non-revoked certificates are admitted.
@@ -230,7 +230,7 @@ struct NeighborRateWindow {
     violations: u32,
 }
 
-/// Unified security guardrail for the overlay routing layer (`PLAN.md` §7.4.6, `CPHelp.md` §5.2):
+/// Unified security guardrail for the overlay routing layer (`PLAN_v2.1.md` §7.4.6, `CPHelp.md` §5.2):
 /// 1. Trust-domain & revocation filter
 /// 2. Per-neighbor route control rate limit (`<= 20 msg/s`) + reputation penalty counter
 /// 3. Mandatory signed announcement verification (unsigned / forged announcements rejected)
@@ -325,7 +325,7 @@ impl RouteSecurityGuard {
     }
 }
 
-/// Enforces the Not-an-Exit-Node invariant on a routing target identifier (`PLAN.md` §7.4.6):
+/// Enforces the Not-an-Exit-Node invariant on a routing target identifier (`PLAN_v2.1.md` §7.4.6):
 /// rejects external URL schemes (`http://`, `https://`, `socks://`, `tcp://`, `udp://`) and
 /// raw external IP:port proxy strings so ECHO relays ONLY forward to ECHO overlay device IDs.
 pub fn enforce_not_exit_node_target(target_device_id: &str) -> Result<(), NetError> {
@@ -346,7 +346,7 @@ pub fn enforce_not_exit_node_target(target_device_id: &str) -> Result<(), NetErr
     Ok(())
 }
 
-/// Enforces the Not-an-Exit-Node invariant on raw relayed wire frames (`PLAN.md` §7.4.6):
+/// Enforces the Not-an-Exit-Node invariant on raw relayed wire frames (`PLAN_v2.1.md` §7.4.6):
 /// relayed bytes MUST start with `EchoFrameV2` magic (`0xEC 0x4F`).
 pub fn enforce_not_exit_node_frame(wire_bytes: &[u8]) -> Result<(), NetError> {
     if wire_bytes.len() < 2

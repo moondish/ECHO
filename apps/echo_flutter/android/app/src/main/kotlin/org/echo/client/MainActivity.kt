@@ -1,5 +1,6 @@
 package org.echo.client
 
+import android.app.KeyguardManager
 import android.content.Intent
 import android.os.Build
 import android.view.WindowManager
@@ -16,7 +17,10 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterFragmentActivity() {
     companion object {
         private const val CHANNEL = "org.echo.client/platform"
+        private const val REQUEST_PRESENCE = 7301
     }
+
+    private var pendingPresenceResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -51,11 +55,40 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(null)
                     }
                     "confirmPresence" -> {
-                        // In production builds, wired to BiometricPrompt via FlutterFragmentActivity.
-                        result.success(true)
+                        // Fail closed: require the device screen-lock credential (PIN / pattern /
+                        // password / biometric) via KeyguardManager. Never returns `true` without it.
+                        val reason = call.argument<String>("reason") ?: "ECHO"
+                        if (pendingPresenceResult != null) {
+                            result.success(false)
+                        } else {
+                            val km = getSystemService(KEYGUARD_SERVICE) as KeyguardManager
+                            if (!km.isDeviceSecure) {
+                                result.success(false)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                val intent = km.createConfirmDeviceCredentialIntent("ECHO", reason)
+                                if (intent == null) {
+                                    result.success(false)
+                                } else {
+                                    pendingPresenceResult = result
+                                    @Suppress("DEPRECATION")
+                                    startActivityForResult(intent, REQUEST_PRESENCE)
+                                }
+                            }
+                        }
                     }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_PRESENCE) {
+            pendingPresenceResult?.success(resultCode == RESULT_OK)
+            pendingPresenceResult = null
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 }

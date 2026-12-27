@@ -32,6 +32,14 @@ pub fn mailbox_queue_id(uid: &str) -> Vec<u8> {
     h.finalize().as_bytes().to_vec()
 }
 
+/// Computes the domain-separated 32-byte BLAKE3 hash of a raw session token matching `echo-server`.
+pub fn hash_wire_session_token(raw_token: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ECHO-v2.1-SESSION-TOKEN");
+    h.update(raw_token);
+    *h.finalize().as_bytes()
+}
+
 /// Computes the deterministic 32-byte delivery capability token bound to `(uid, root_pubkey)`.
 ///
 /// Only senders who resolved the recipient's authentic `AccountRecord` (with `root_pubkey`)
@@ -263,6 +271,9 @@ fn leading_zero_bits(digest: &[u8; 32]) -> u8 {
     total
 }
 
+/// Maximum client-side PoW difficulty bits solved synchronously (protects against rogue server CPU DoS).
+pub const CLIENT_MAX_POW_BITS: u8 = 28;
+
 /// Solves a server-issued [`WirePowChallenge`] for exact case-sensitive `uid`.
 ///
 /// Rejects unreasonable server difficulty (`> 28` bits) to protect clients from CPU DoS.
@@ -273,10 +284,10 @@ pub fn solve_wire_pow_challenge(
     if !challenge.required || challenge.difficulty_bits == 0 {
         return Ok(None);
     }
-    if challenge.difficulty_bits > 32 {
+    if challenge.difficulty_bits > CLIENT_MAX_POW_BITS {
         return Err(BridgeError::InvalidArg(format!(
-            "节点要求的工作量证明难度过高（{} bit，客户端安全上限 32 bit）",
-            challenge.difficulty_bits
+            "节点要求的工作量证明难度过高（{} bit，客户端安全上限 {} bit）",
+            challenge.difficulty_bits, CLIENT_MAX_POW_BITS
         )));
     }
     let mut nonce: u64 = 0;
@@ -328,6 +339,19 @@ pub fn request_and_solve_pow(
     }
 }
 
+/// Wire permanent device revocation record matching `echo_server::store::DeviceRevocationRecord`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDeviceRevocationRecord {
+    /// Revoked device ID.
+    pub device_id: String,
+    /// Owning account UID.
+    pub uid: String,
+    /// Root-signed revocation certificate bytes.
+    pub revocation_cert: Vec<u8>,
+    /// Revocation timestamp in Unix ms.
+    pub revoked_at: u64,
+}
+
 /// Wire registration bootstrap request matching `echo_server::store::AccountBootstrapRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireAccountBootstrapRequest {
@@ -357,6 +381,9 @@ pub enum WireNodeRpcRequest {
         queue_id: Vec<u8>,
         /// 32-byte delivery capability token.
         capability_token: [u8; 32],
+        /// Raw session token proving queue ownership.
+        #[serde(default)]
+        session_token: Option<Vec<u8>>,
     },
     /// Deliver an E2EE sealed envelope to `queue_id`.
     MailboxDeliver {
@@ -373,6 +400,9 @@ pub enum WireNodeRpcRequest {
         queue_id: Vec<u8>,
         /// Last processed monotonic sequence cursor.
         after_seq: u64,
+        /// Raw session token proving queue ownership.
+        #[serde(default)]
+        session_token: Option<Vec<u8>>,
     },
     /// Long-poll / real-time push wait for envelopes with `mailbox_seq > after_seq`.
     MailboxWait {
@@ -382,6 +412,9 @@ pub enum WireNodeRpcRequest {
         after_seq: u64,
         /// Server wait timeout in ms.
         timeout_ms: u64,
+        /// Raw session token proving queue ownership.
+        #[serde(default)]
+        session_token: Option<Vec<u8>>,
     },
     /// Permanently purge envelopes with `mailbox_seq <= up_to_seq`.
     MailboxBatchAck {
@@ -389,6 +422,9 @@ pub enum WireNodeRpcRequest {
         queue_id: Vec<u8>,
         /// Highest processed sequence cursor.
         up_to_seq: u64,
+        /// Raw session token proving queue ownership.
+        #[serde(default)]
+        session_token: Option<Vec<u8>>,
     },
     /// Request a single-use Proof-of-Work challenge for registration or login.
     RequestPowChallenge {
@@ -416,6 +452,12 @@ pub enum WireNodeRpcRequest {
         /// Proof-of-Work solution when required by the node.
         #[serde(default)]
         pow_solution: Option<WirePowSolution>,
+        /// Optional active device ID requesting a refreshed session token.
+        #[serde(default)]
+        device_id: Option<String>,
+        /// Optional `BLAKE3` session token hash to bind to `device_id`.
+        #[serde(default)]
+        session_token_hash: Option<[u8; 32]>,
     },
     /// Fetch account identity, OPAQUE record, and active devices.
     FetchAccount {
@@ -428,6 +470,14 @@ pub enum WireNodeRpcRequest {
         device_id: String,
         /// Requested algorithm IDs.
         alg_ids: Vec<u32>,
+    },
+    /// Atomically revoke a device on the node.
+    RevokeDevice {
+        /// Revocation record.
+        revocation: WireDeviceRevocationRecord,
+        /// Raw session token belonging to an active device of `revocation.uid`.
+        #[serde(default)]
+        session_token: Option<Vec<u8>>,
     },
 }
 
@@ -483,6 +533,11 @@ pub enum WireNodeRpcResponse {
     ComponentPreKeys {
         /// Returned PreKey rows.
         prekeys: Vec<WirePreKeyRecord>,
+    },
+    /// Device revoked on the node.
+    DeviceRevoked {
+        /// Revoked device ID.
+        device_id: String,
     },
     /// Server-side error response.
     Error {

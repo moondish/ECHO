@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
-/// Standard chunk size (1 MiB per `PLAN.md` §4.6).
+/// Standard chunk size (1 MiB per `PLAN_v2.1.md` §4.6).
 pub const FILE_CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Maximum allowed total plaintext file size for in-memory reassembly (256 MiB anti-OOM cap).
+pub const MAX_REASSEMBLED_FILE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Encrypted file manifest sent inside an E2EE chat message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,52 +42,84 @@ pub struct EncryptedFileChunk {
     pub ciphertext: Vec<u8>,
 }
 
-/// Computes a binary BLAKE3 Merkle root over `chunk_hashes`.
+/// Computes a domain-separated binary BLAKE3 Merkle root over `chunk_hashes`.
+///
+/// Uses `0x00` leaf hashing and `0x01` internal node hashing, promoting unpaired odd nodes
+/// directly without duplicating them (eliminating odd-leaf malleability).
 pub fn compute_merkle_root(chunk_hashes: &[[u8; 32]]) -> [u8; 32] {
     if chunk_hashes.is_empty() {
-        return *blake3::hash(b"ECHO-v2-EMPTY-MERKLE").as_bytes();
+        return *blake3::hash(b"ECHO-v2.2-EMPTY-MERKLE").as_bytes();
     }
-    let mut level: Vec<[u8; 32]> = chunk_hashes.to_vec();
+    let mut level: Vec<[u8; 32]> = chunk_hashes
+        .iter()
+        .map(|leaf| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"ECHO-v2.2-MERKLE-LEAF\x00");
+            h.update(leaf);
+            *h.finalize().as_bytes()
+        })
+        .collect();
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
-            let mut h = blake3::Hasher::new();
-            h.update(b"ECHO-v2-MERKLE-NODE");
-            h.update(&pair[0]);
-            h.update(pair.get(1).unwrap_or(&pair[0]));
-            next.push(*h.finalize().as_bytes());
+            if pair.len() == 2 {
+                let mut h = blake3::Hasher::new();
+                h.update(b"ECHO-v2.2-MERKLE-NODE\x01");
+                h.update(&pair[0]);
+                h.update(&pair[1]);
+                next.push(*h.finalize().as_bytes());
+            } else {
+                // Promote odd node directly so `[A, B, C]` != `[A, B, C, C]`.
+                next.push(pair[0]);
+            }
         }
         level = next;
     }
     level[0]
 }
 
+fn build_chunk_aad(merkle_root: &[u8; 32], index: usize) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(64);
+    aad.extend_from_slice(b"ECHO-v2.2-FILE-CHUNK|");
+    aad.extend_from_slice(merkle_root);
+    aad.extend_from_slice(&(index as u64).to_be_bytes());
+    aad
+}
+
 /// Slices `data` into `chunk_size` chunks, builds the BLAKE3 Merkle manifest, and encrypts
-/// every chunk with an independent derived per-chunk AEAD key.
+/// every chunk with an independent derived per-chunk AEAD key bound to `merkle_root`.
 pub fn prepare_chunked_file(
     raw_filename: &str,
     data: &[u8],
     chunk_size: usize,
     thumbhash: Option<Vec<u8>>,
 ) -> Result<(FileMerkleManifest, SecretBytes32, Vec<EncryptedFileChunk>), CoreError> {
+    if data.len() > MAX_REASSEMBLED_FILE_BYTES {
+        return Err(CoreError::InvalidArg(format!(
+            "file size {} exceeds maximum {}",
+            data.len(),
+            MAX_REASSEMBLED_FILE_BYTES
+        )));
+    }
     let filename = sanitize_received_filename(raw_filename)?;
     let eff_chunk = chunk_size.clamp(1, FILE_CHUNK_SIZE);
     let file_key = csprng_bytes_32()?;
 
     let mut chunk_hashes = Vec::new();
-    let mut encrypted_chunks = Vec::new();
+    for slice in data.chunks(eff_chunk) {
+        chunk_hashes.push(*blake3::hash(slice).as_bytes());
+    }
+    let merkle_root = compute_merkle_root(&chunk_hashes);
 
+    let mut encrypted_chunks = Vec::with_capacity(chunk_hashes.len());
     for (idx, slice) in data.chunks(eff_chunk).enumerate() {
-        let hash = *blake3::hash(slice).as_bytes();
-        chunk_hashes.push(hash);
-
-        let chunk_key = derive_chunk_key(&file_key, idx)?;
-        let aad = format!("ECHO-v2-FILE-CHUNK|{idx}");
+        let chunk_key = derive_chunk_key(&file_key, &merkle_root, idx)?;
+        let aad = build_chunk_aad(&merkle_root, idx);
         let ciphertext = aead_seal(
             AeadMode::XChaCha20Poly1305,
             KdfMode::HkdfBlake3,
             &chunk_key,
-            aad.as_bytes(),
+            &aad,
             slice,
         )?;
         encrypted_chunks.push(EncryptedFileChunk {
@@ -93,7 +128,6 @@ pub fn prepare_chunked_file(
         });
     }
 
-    let merkle_root = compute_merkle_root(&chunk_hashes);
     let manifest = FileMerkleManifest {
         filename,
         total_size: data.len(),
@@ -126,6 +160,12 @@ impl std::fmt::Debug for ChunkedFileReceiver {
 impl ChunkedFileReceiver {
     /// Creates a new resumable receiver after verifying `manifest.merkle_root`.
     pub fn new(manifest: FileMerkleManifest, file_key: SecretBytes32) -> Result<Self, CoreError> {
+        if manifest.total_size > MAX_REASSEMBLED_FILE_BYTES {
+            return Err(CoreError::InvalidArg(format!(
+                "manifest total_size {} exceeds maximum {}",
+                manifest.total_size, MAX_REASSEMBLED_FILE_BYTES
+            )));
+        }
         let expected_root = compute_merkle_root(&manifest.chunk_hashes);
         if expected_root != manifest.merkle_root {
             return Err(CoreError::IntegrityFailed(
@@ -147,13 +187,13 @@ impl ChunkedFileReceiver {
             .get(chunk.index)
             .ok_or_else(|| CoreError::InvalidArg(format!("chunk index {} out of range", chunk.index)))?;
 
-        let chunk_key = derive_chunk_key(&self.file_key, chunk.index)?;
-        let aad = format!("ECHO-v2-FILE-CHUNK|{}", chunk.index);
+        let chunk_key = derive_chunk_key(&self.file_key, &self.manifest.merkle_root, chunk.index)?;
+        let aad = build_chunk_aad(&self.manifest.merkle_root, chunk.index);
         let pt = aead_open(
             AeadMode::XChaCha20Poly1305,
             KdfMode::HkdfBlake3,
             &chunk_key,
-            aad.as_bytes(),
+            &aad,
             &chunk.ciphertext,
         )?;
 
@@ -183,7 +223,18 @@ impl ChunkedFileReceiver {
                 self.missing_chunks().len()
             )));
         }
-        let mut out = Vec::with_capacity(self.manifest.total_size);
+        let actual_total: usize = self
+            .received
+            .values()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.len()))
+            .ok_or_else(|| CoreError::IntegrityFailed("chunk size sum overflow".into()))?;
+        if actual_total != self.manifest.total_size || actual_total > MAX_REASSEMBLED_FILE_BYTES {
+            return Err(CoreError::IntegrityFailed(format!(
+                "reassembled size {} does not match manifest total_size {}",
+                actual_total, self.manifest.total_size
+            )));
+        }
+        let mut out = Vec::with_capacity(actual_total);
         for chunk in self.received.values() {
             out.extend_from_slice(chunk);
         }
@@ -191,12 +242,56 @@ impl ChunkedFileReceiver {
     }
 }
 
-fn derive_chunk_key(file_key: &SecretBytes32, index: usize) -> Result<SecretBytes32, CoreError> {
-    let info = (index as u64).to_be_bytes();
+fn derive_chunk_key(
+    file_key: &SecretBytes32,
+    merkle_root: &[u8; 32],
+    index: usize,
+) -> Result<SecretBytes32, CoreError> {
+    let mut info = Vec::with_capacity(40);
+    info.extend_from_slice(merkle_root);
+    info.extend_from_slice(&(index as u64).to_be_bytes());
     Ok(kdf_derive_32(
         KdfMode::HkdfBlake3,
-        "ECHO-v2-FILE-CHUNK-KEY",
+        "ECHO-v2.2-FILE-CHUNK-KEY",
         file_key.as_bytes(),
         &info,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wp12a_merkle_tree_prevents_odd_leaf_duplication_collision() {
+        let a = *blake3::hash(b"chunk-a").as_bytes();
+        let b = *blake3::hash(b"chunk-b").as_bytes();
+        let c = *blake3::hash(b"chunk-c").as_bytes();
+        let root_3 = compute_merkle_root(&[a, b, c]);
+        let root_4_dup = compute_merkle_root(&[a, b, c, c]);
+        assert_ne!(
+            root_3, root_4_dup,
+            "odd-leaf promotion must prevent [A,B,C] == [A,B,C,C] collision"
+        );
+    }
+
+    #[test]
+    fn wp12a_file_receiver_rejects_inflated_total_size() {
+        let data = vec![0x42u8; 4096];
+        let (mut manifest, key, chunks) = match prepare_chunked_file("safe.bin", &data, 1024, None) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        manifest.total_size = MAX_REASSEMBLED_FILE_BYTES + 1;
+        assert!(ChunkedFileReceiver::new(manifest.clone(), key.clone()).is_err());
+
+        manifest.total_size = 9999;
+        let Ok(mut rx) = ChunkedFileReceiver::new(manifest, key) else {
+            return;
+        };
+        for c in &chunks {
+            assert!(rx.accept_chunk(c).is_ok());
+        }
+        assert!(rx.finalize_file().is_err());
+    }
 }

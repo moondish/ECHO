@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../application/models.dart';
@@ -37,15 +38,44 @@ class EchoPlatformServices {
 
   /// Requests native biometric/PIN presence confirmation before high-risk operations
   /// (mnemonic export, device approval, crypto policy downgrade, mod privilege grant).
-  static Future<bool> requestPresenceConfirmation(String reason) async {
+  ///
+  /// - Android: system screen-lock credential (`KeyguardManager`) via the native channel.
+  /// - Desktop (no native channel): an explicit modal confirmation dialog rendered by Flutter,
+  ///   so the call can never silently succeed. If no [context] is available the request
+  ///   **fails closed** (returns `false`).
+  static Future<bool> requestPresenceConfirmation(
+    String reason, {
+    BuildContext? context,
+    String confirmLabel = 'Confirm',
+    String cancelLabel = 'Cancel',
+  }) async {
     try {
       final result = await _channel.invokeMethod<bool>('confirmPresence', <String, Object>{
         'reason': reason,
       });
       return result ?? false;
     } on MissingPluginException {
-      // In desktop mock / test mode, allow explicit UI dialog confirmation fallback.
-      return true;
+      if (context == null || !context.mounted) return false;
+      final ok = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          content: Text(reason),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: Text(cancelLabel),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(confirmLabel),
+            ),
+          ],
+        ),
+      );
+      return ok ?? false;
+    } on PlatformException {
+      return false;
     }
   }
 }

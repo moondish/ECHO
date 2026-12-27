@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -29,7 +30,15 @@ class EchoForegroundService : Service() {
         val tier = intent?.getStringExtra(EXTRA_TIER) ?: "alwaysOnDirect"
         ensureNotificationChannel()
         val notification = buildNotification(tier)
-        startForeground(NOTIFICATION_ID, notification)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
         acquireLocks()
         return START_STICKY
     }
@@ -82,7 +91,8 @@ class EchoForegroundService : Service() {
             "常驻直连保活中（NAT 心跳对齐省电模式）"
         }
         return builder
-            .setContentTitle("ECHO v2.1 端到端加密")
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setContentTitle("ECHO 端到端加密")
             .setContentText(text)
             .setOngoing(true)
             .build()

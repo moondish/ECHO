@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq;
 use crate::error::NetError;
 use crate::policy::{DeviceClass, MobilePowerMeshPolicy, NatTableGuardConfig};
 
-/// Maximum single `DCUtR` introduction packet size (2 KiB per `PLAN.md` §4.2).
+/// Maximum single `DCUtR` introduction packet size (2 KiB per `PLAN_v2.1.md` §4.2).
 pub const DCUTR_MAX_PACKET_BYTES: usize = 2048;
 
 /// Default `DCUtR` micro token bucket rate limit per peer per minute.
@@ -61,7 +61,7 @@ pub struct RoutePlanInput {
     pub has_peer_blind_relay: bool,
 }
 
-/// Plans the optimal transport path following the 4-level adaptive fallback chain (`PLAN.md` §4.3).
+/// Plans the optimal transport path following the 4-level adaptive fallback chain (`PLAN_v2.1.md` §4.3).
 pub fn plan_connection_route(input: RoutePlanInput) -> PlannedRoute {
     // IP-Shield strictly hides real IP from untrusted contacts by forcing a blind relay hop.
     if input.ip_shield_enabled {
@@ -231,7 +231,7 @@ impl CircuitRelayV2 {
     }
 }
 
-/// Online group member summary used to choose adaptive group topology (`PLAN.md` §4.4).
+/// Online group member summary used to choose adaptive group topology (`PLAN_v2.1.md` §4.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupMemberProfile {
     /// Device platform.
@@ -260,7 +260,7 @@ pub enum GroupTopology {
     },
 }
 
-/// Selects adaptive group topology per `PLAN.md` §4.4.
+/// Selects adaptive group topology per `PLAN_v2.1.md` §4.4.
 pub fn select_group_topology(members: &[GroupMemberProfile]) -> GroupTopology {
     if members.len() <= 8 {
         return GroupTopology::FullMesh;

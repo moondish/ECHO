@@ -9,12 +9,18 @@
 
 use core::ffi::{c_char, CStr};
 use core::ptr;
+use core::sync::atomic::{compiler_fence, Ordering};
 use std::ffi::CString;
 use std::sync::{Mutex, OnceLock};
 
 use echo_ffi_abi::{echo_ffi_guard, EchoLibInfo, EchoStatus, ECHO_ABI_VERSION};
+use zeroize::Zeroizing;
 
+use crate::api::BridgeError;
 use crate::production::ProductionEngine;
+
+/// Maximum FFI input buffer allocation size (`128 MiB`) to prevent OOM abort across `extern "C"`.
+const MAX_FFI_ALLOC_BYTES: usize = 128 * 1024 * 1024;
 
 /// Capability bitmask exported by `libecho_bridge`:
 /// - bit 0: Native `dart:ffi` / FRB v2 multi-account & SQLCipher production runtime
@@ -114,15 +120,17 @@ pub unsafe extern "C" fn echo_bridge_invoke(
 
         match engine.handle_json(req_str) {
             Ok(data_json) => {
-                let wrapped = format!(r#"{{"ok":true,"data":{data_json}}}"#);
+                let data_z = Zeroizing::new(data_json);
+                let wrapped = Zeroizing::new(format!(r#"{{"ok":true,"data":{}}}"#, *data_z));
                 write_json_out(out_resp_json, &wrapped);
                 EchoStatus::Ok
             }
             Err(e) => {
+                let status = map_bridge_error_status(&e);
                 let err_val = serde_json::json!({ "ok": false, "error": e.to_string() });
                 let err_str = err_val.to_string();
                 write_json_out(out_resp_json, &err_str);
-                EchoStatus::ErrInvalidArg
+                status
             }
         }
     })
@@ -190,16 +198,19 @@ pub unsafe extern "C" fn echo_bridge_read_chunk(
 /// `ptr` must be null or previously returned by [`echo_bridge_invoke`] and freed at most once.
 #[no_mangle]
 pub unsafe extern "C" fn echo_bridge_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        // SAFETY: `ptr` originated from `CString::into_raw` in this dynamic library.
-        let cstr = unsafe { CString::from_raw(ptr) };
-        let mut bytes = cstr.into_bytes();
-        for b in &mut bytes {
-            // SAFETY: Volatile write prevents dead-store elimination.
-            unsafe { ptr::write_volatile(b, 0) };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            // SAFETY: `ptr` originated from `CString::into_raw` in this dynamic library.
+            let cstr = unsafe { CString::from_raw(ptr) };
+            let mut bytes = cstr.into_bytes_with_nul();
+            for b in &mut bytes {
+                // SAFETY: Volatile write prevents dead-store elimination.
+                unsafe { ptr::write_volatile(b, 0) };
+            }
+            compiler_fence(Ordering::SeqCst);
+            drop(bytes);
         }
-        drop(bytes);
-    }
+    }));
 }
 
 /// Releases and volatile-zeroes a byte buffer allocated by [`echo_bridge_read_chunk`] or
@@ -209,28 +220,35 @@ pub unsafe extern "C" fn echo_bridge_free_string(ptr: *mut c_char) {
 /// `(ptr, len)` must originate from this library and be freed at most once.
 #[no_mangle]
 pub unsafe extern "C" fn echo_bridge_free_bytes(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() && len > 0 {
-        // SAFETY: Reconstructs the boxed slice allocated by this dynamic library.
-        let mut boxed = unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) };
-        for b in boxed.iter_mut() {
-            // SAFETY: Volatile write prevents dead-store elimination.
-            unsafe { ptr::write_volatile(b, 0) };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !ptr.is_null() && len > 0 {
+            // SAFETY: Reconstructs the boxed slice allocated by this dynamic library.
+            let mut boxed =
+                unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) };
+            for b in boxed.iter_mut() {
+                // SAFETY: Volatile write prevents dead-store elimination.
+                unsafe { ptr::write_volatile(b, 0) };
+            }
+            compiler_fence(Ordering::SeqCst);
+            drop(boxed);
         }
-        drop(boxed);
-    }
+    }));
 }
 
 /// Allocates a zeroed `len`-byte buffer owned by `libecho_bridge` for zero-dependency `dart:ffi`
 /// input marshaling. Caller MUST release via [`echo_bridge_free_bytes`].
 #[no_mangle]
 pub extern "C" fn echo_bridge_alloc(len: usize) -> *mut u8 {
-    if len == 0 {
-        return ptr::null_mut();
-    }
-    let mut boxed = vec![0u8; len].into_boxed_slice();
-    let raw = boxed.as_mut_ptr();
-    core::mem::forget(boxed);
-    raw
+    std::panic::catch_unwind(|| {
+        if len == 0 || len > MAX_FFI_ALLOC_BYTES {
+            return ptr::null_mut();
+        }
+        let mut boxed = vec![0u8; len].into_boxed_slice();
+        let raw = boxed.as_mut_ptr();
+        core::mem::forget(boxed);
+        raw
+    })
+    .unwrap_or(ptr::null_mut())
 }
 
 /// Initializes the production bridge engine from a UTF-8 byte slice `(path_ptr, path_len)`.
@@ -270,27 +288,36 @@ pub unsafe extern "C" fn echo_bridge_init_bytes(path_ptr: *const u8, path_len: u
 pub unsafe extern "C" fn echo_bridge_invoke_bytes(req_ptr: *const u8, req_len: usize) -> *mut u8 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if req_ptr.is_null() || req_len == 0 {
-            return r#"{"ok":false,"error":"empty request"}"#.to_owned();
+            return Zeroizing::new(r#"{"ok":false,"error":"empty request"}"#.to_owned());
         }
         let Some(engine_lock) = ENGINE.get() else {
-            return r#"{"ok":false,"error":"bridge engine not initialized"}"#.to_owned();
+            return Zeroizing::new(
+                r#"{"ok":false,"error":"bridge engine not initialized"}"#.to_owned(),
+            );
         };
         // SAFETY: Caller guarantees valid readable slice.
         let slice = unsafe { core::slice::from_raw_parts(req_ptr, req_len) };
         let Ok(req_str) = core::str::from_utf8(slice) else {
-            return r#"{"ok":false,"error":"invalid UTF-8 request"}"#.to_owned();
+            return Zeroizing::new(r#"{"ok":false,"error":"invalid UTF-8 request"}"#.to_owned());
         };
         let Ok(mut engine) = engine_lock.lock() else {
-            return r#"{"ok":false,"error":"engine lock poisoned"}"#.to_owned();
+            return Zeroizing::new(r#"{"ok":false,"error":"engine lock poisoned"}"#.to_owned());
         };
         match engine.handle_json(req_str) {
-            Ok(data_json) => format!(r#"{{"ok":true,"data":{data_json}}}"#),
-            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+            Ok(data_json) => {
+                let data_z = Zeroizing::new(data_json);
+                Zeroizing::new(format!(r#"{{"ok":true,"data":{}}}"#, *data_z))
+            }
+            Err(e) => Zeroizing::new(
+                serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+            ),
         }
     }));
 
     let resp_str = result.unwrap_or_else(|_| {
-        r#"{"ok":false,"error":"internal bridge panic caught at FFI boundary"}"#.to_owned()
+        Zeroizing::new(
+            r#"{"ok":false,"error":"internal bridge panic caught at FFI boundary"}"#.to_owned(),
+        )
     });
     alloc_len_prefixed_bytes(resp_str.as_bytes())
 }
@@ -317,7 +344,7 @@ pub unsafe extern "C" fn echo_bridge_read_chunk_bytes(
         // SAFETY: Caller guarantees valid readable slices.
         let chunk = core::str::from_utf8(unsafe { core::slice::from_raw_parts(chunk_ptr, chunk_len) }).ok()?;
         let engine = engine_lock.lock().ok()?;
-        engine.read_decrypted_chunk(acc, chunk).ok()
+        engine.read_decrypted_chunk(acc, chunk).ok().map(Zeroizing::new)
     }));
     match res {
         Ok(Some(bytes)) => alloc_len_prefixed_bytes(&bytes),
@@ -326,14 +353,31 @@ pub unsafe extern "C" fn echo_bridge_read_chunk_bytes(
 }
 
 fn alloc_len_prefixed_bytes(payload: &[u8]) -> *mut u8 {
-    let len_u32 = payload.len() as u32;
-    let mut buf = Vec::with_capacity(4 + payload.len());
+    let Ok(len_u32) = u32::try_from(payload.len()) else {
+        return ptr::null_mut();
+    };
+    let Some(total_cap) = payload.len().checked_add(4) else {
+        return ptr::null_mut();
+    };
+    let mut buf = Vec::with_capacity(total_cap);
     buf.extend_from_slice(&len_u32.to_le_bytes());
     buf.extend_from_slice(payload);
     let mut boxed = buf.into_boxed_slice();
     let raw = boxed.as_mut_ptr();
     core::mem::forget(boxed);
     raw
+}
+
+fn map_bridge_error_status(err: &BridgeError) -> EchoStatus {
+    match err {
+        BridgeError::InvalidArg(_) | BridgeError::Core(_) => EchoStatus::ErrInvalidArg,
+        BridgeError::Crypto(echo_crypto::CryptoError::PolicyDowngrade(_)) => {
+            EchoStatus::ErrPolicyDowngrade
+        }
+        BridgeError::Crypto(_) => EchoStatus::ErrCryptoVerifyFailed,
+        BridgeError::Io(_) => EchoStatus::ErrStorageIo,
+        BridgeError::Internal(_) => EchoStatus::ErrInternalPanic,
+    }
 }
 
 fn write_json_out(out_ptr: *mut *mut c_char, json: &str) {

@@ -18,7 +18,7 @@ use echo_crypto::enclave::csprng_bytes_32;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::ServerError;
-use crate::store::{current_unix_ms, extract_uid_local_part, AuthStoreConfig};
+use crate::store::{current_unix_ms, encode_hex, extract_uid_local_part, AuthStoreConfig, HotStore};
 
 /// Lifetime of an issued PoW challenge before expiry (120 seconds).
 pub const POW_CHALLENGE_TTL_MS: u64 = 120_000;
@@ -96,7 +96,7 @@ pub struct PowSolution {
     pub nonce: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingChallenge {
     action: PowAction,
     uid: String,
@@ -188,15 +188,20 @@ impl PowChallengeEngine {
             ));
         }
 
-        let difficulty_bits = if mode == PowPolicyMode::Auto && table.len() >= AUTO_ESCALATION_THRESHOLD
-        {
-            base_bits
-                .saturating_add(2)
-                .min(base_bits.saturating_add(6))
-                .min(crate::store::MAX_POW_DIFFICULTY_BITS)
+        let escalation: u8 = if mode != PowPolicyMode::Auto {
+            0
+        } else if table.len() >= 16_384 {
+            6
+        } else if table.len() >= 2_048 {
+            4
+        } else if table.len() >= AUTO_ESCALATION_THRESHOLD {
+            2
         } else {
-            base_bits
+            0
         };
+        let difficulty_bits = base_bits
+            .saturating_add(escalation)
+            .min(crate::store::MAX_POW_DIFFICULTY_BITS);
         let expires_at_ms = now.saturating_add(POW_CHALLENGE_TTL_MS);
 
         table.insert(
@@ -285,6 +290,108 @@ impl PowChallengeEngine {
             )));
         }
 
+        Ok(Some(pending.difficulty_bits))
+    }
+
+    /// Multi-instance safe variant: stores the single-use challenge in [`HotStore`] (`pow:<hex>`).
+    pub fn issue_challenge_in_hot(
+        &self,
+        hot: &dyn HotStore,
+        action: PowAction,
+        uid: &str,
+    ) -> Result<PowChallenge, ServerError> {
+        let _ = extract_uid_local_part(uid)?;
+        let mode = self.policy_for(action);
+        let base_bits = self.base_bits_for(action);
+        if mode == PowPolicyMode::Off || base_bits == 0 {
+            return Ok(PowChallenge {
+                required: false,
+                action,
+                challenge_id: [0u8; 16],
+                seed: [0u8; 32],
+                difficulty_bits: 0,
+                expires_at_ms: 0,
+            });
+        }
+        let now = current_unix_ms();
+        let rand_id_full = csprng_bytes_32()?;
+        let mut challenge_id = [0u8; 16];
+        challenge_id.copy_from_slice(&rand_id_full.as_bytes()[..16]);
+        let seed = *csprng_bytes_32()?.as_bytes();
+        let difficulty_bits = base_bits.min(crate::store::MAX_POW_DIFFICULTY_BITS);
+        let expires_at_ms = now.saturating_add(POW_CHALLENGE_TTL_MS);
+
+        let entry = PendingChallenge {
+            action,
+            uid: uid.to_owned(),
+            seed,
+            difficulty_bits,
+            expires_at_ms,
+        };
+        let encoded = serde_json::to_vec(&entry)
+            .map_err(|e| ServerError::Storage(format!("encode pow challenge failed: {e}")))?;
+        let key = format!("pow:{}", encode_hex(&challenge_id));
+        hot.set_ephemeral(&key, encoded, POW_CHALLENGE_TTL_MS / 1000)?;
+
+        Ok(PowChallenge {
+            required: true,
+            action,
+            challenge_id,
+            seed,
+            difficulty_bits,
+            expires_at_ms,
+        })
+    }
+
+    /// Multi-instance safe variant: atomically consumes and verifies a challenge from [`HotStore`].
+    pub fn verify_and_consume_in_hot(
+        &self,
+        hot: &dyn HotStore,
+        action: PowAction,
+        uid: &str,
+        solution: Option<&PowSolution>,
+    ) -> Result<Option<u8>, ServerError> {
+        if !self.is_required(action) {
+            return Ok(None);
+        }
+        let Some(sol) = solution else {
+            return Err(ServerError::Unauthorized(format!(
+                "proof-of-work required for '{}' on this node; call RequestPowChallenge first",
+                action.as_tag()
+            )));
+        };
+        let key = format!("pow:{}", encode_hex(&sol.challenge_id));
+        let Some(raw) = hot.take_ephemeral(&key)? else {
+            return Err(ServerError::Unauthorized(
+                "invalid, expired, or already-consumed proof-of-work challenge".into(),
+            ));
+        };
+        let pending: PendingChallenge = serde_json::from_slice(&raw)
+            .map_err(|_| ServerError::Unauthorized("corrupt proof-of-work challenge".into()))?;
+        let now = current_unix_ms();
+        if pending.expires_at_ms < now {
+            return Err(ServerError::Unauthorized(
+                "proof-of-work challenge expired".into(),
+            ));
+        }
+        if pending.action != action {
+            return Err(ServerError::Unauthorized(
+                "proof-of-work challenge action mismatch".into(),
+            ));
+        }
+        if pending.uid != uid {
+            return Err(ServerError::Unauthorized(
+                "proof-of-work challenge UID mismatch (strictly case-sensitive)".into(),
+            ));
+        }
+        let digest = compute_pow_digest(action, uid, &sol.challenge_id, &pending.seed, sol.nonce);
+        let zeros = leading_zero_bits(&digest);
+        if zeros < pending.difficulty_bits {
+            return Err(ServerError::Unauthorized(format!(
+                "insufficient proof-of-work: got {zeros} leading zero bits, required {}",
+                pending.difficulty_bits
+            )));
+        }
         Ok(Some(pending.difficulty_bits))
     }
 }

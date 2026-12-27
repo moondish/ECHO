@@ -282,6 +282,7 @@ class LangPackStore {
     strings: {
       'app.title': 'ECHO v2.1',
       'common.cancel': '取消',
+      'common.confirm': '确认',
       'common.delete': '删除',
       'common.create': '创建',
       'common.close': '关闭',
@@ -731,6 +732,7 @@ class LangPackStore {
     strings: {
       'app.title': 'ECHO v2.1',
       'common.cancel': 'Cancel',
+      'common.confirm': 'Confirm',
       'common.delete': 'Delete',
       'common.create': 'Create',
       'common.close': 'Close',

@@ -1,7 +1,7 @@
 import 'dart:io' show Directory, File, Platform, Process;
 
 /// Pure-local desktop utilities (native file picker, save-as dialog, clipboard PNG paste,
-/// and OS desktop notifications) with zero external network calls (`PLAN.md` §11.2 compliant).
+/// and OS desktop notifications) with zero external network calls (`PLAN_v2.1.md` §11.2 compliant).
 abstract final class EchoDesktopUtils {
   /// Opens the platform's native file selection dialog and returns the selected path,
   /// or `null` if cancelled or unavailable.
@@ -81,14 +81,21 @@ abstract final class EchoDesktopUtils {
           return null;
         }
       } else if (Platform.isWindows) {
-        final res = await Process.run('powershell', [
-          '-NoProfile',
-          '-Command',
-          'Add-Type -AssemblyName System.Windows.Forms; '
-              '\$d = New-Object System.Windows.Forms.SaveFileDialog; '
-              '\$d.FileName = "$safeName"; '
-              'if (\$d.ShowDialog() -eq "OK") { Write-Output \$d.FileName }',
-        ]);
+        // SECURITY: never interpolate the (attacker-influenced) filename into the PowerShell
+        // script text; pass it through an environment variable and read it as data.
+        final res = await Process.run(
+          'powershell',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            'Add-Type -AssemblyName System.Windows.Forms; '
+                '\$d = New-Object System.Windows.Forms.SaveFileDialog; '
+                '\$d.FileName = \$env:ECHO_SUGGESTED_NAME; '
+                'if (\$d.ShowDialog() -eq \'OK\') { Write-Output \$d.FileName }',
+          ],
+          environment: <String, String>{'ECHO_SUGGESTED_NAME': safeName},
+        );
         if (res.exitCode == 0) {
           final p = (res.stdout as String).trim();
           return p.isEmpty ? null : p;
@@ -157,6 +164,16 @@ abstract final class EchoDesktopUtils {
       }
     } on Object {
       // Best-effort notification.
+    }
+  }
+
+  /// Best-effort deletion of a temporary file (e.g. the clipboard PNG) once it is no longer needed.
+  static Future<void> deleteTempFileQuietly(String path) async {
+    try {
+      final f = File(path);
+      if (await f.exists()) await f.delete();
+    } on Object {
+      // Best-effort cleanup.
     }
   }
 

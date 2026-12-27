@@ -111,10 +111,10 @@ impl EchoHandle {
         Self(((generation as u64) << 32) | (slot as u64))
     }
 
-    /// Returns `true` if this handle is the invalid sentinel.
+    /// Returns `true` if this handle is invalid (zero sentinel or zero generation).
     #[inline]
     pub const fn is_invalid(self) -> bool {
-        self.0 == 0
+        self.0 == 0 || self.generation() == 0
     }
 
     /// Extracts the upper 32-bit generation counter.
@@ -175,7 +175,7 @@ impl EchoByteView {
         if self.len == 0 {
             return Ok(&[]);
         }
-        if self.ptr.is_null() {
+        if self.ptr.is_null() || self.len > (isize::MAX as usize) {
             return Err(EchoStatus::ErrInvalidArg);
         }
         // SAFETY: Caller guarantees `self.ptr` is valid for `self.len` immutable bytes for `'a`.
@@ -268,16 +268,35 @@ impl Drop for EchoOwnedBytes {
 /// `(ptr, len, cap)` must have originated from `Vec<u8>` in the same allocator instance
 /// and must not be freed more than once.
 pub unsafe extern "C" fn echo_default_vec_free(ptr: *mut u8, len: usize, cap: usize) {
-    if !ptr.is_null() && cap > 0 {
-        // SAFETY: Caller guarantees `(ptr, len, cap)` came from `Vec<u8>` in this allocator.
-        let mut vec = unsafe { Vec::from_raw_parts(ptr, len, cap) };
-        // Wipe buffer memory before releasing to allocator as defense-in-depth.
-        for b in &mut vec {
-            // SAFETY: Volatile write prevents dead-store elimination.
-            unsafe { ptr::write_volatile(b, 0) };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !ptr.is_null() && cap > 0 && len <= cap {
+            // Wipe the entire allocated capacity (including spare bytes) before deallocating.
+            for i in 0..cap {
+                // SAFETY: `ptr` owns `cap` writable bytes from the originating `Vec<u8>`.
+                unsafe { ptr::write_volatile(ptr.add(i), 0) };
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            // SAFETY: Caller guarantees `(ptr, len, cap)` came from `Vec<u8>` in this allocator.
+            let vec = unsafe { Vec::from_raw_parts(ptr, len, cap) };
+            drop(vec);
         }
-        drop(vec);
-    }
+    }));
+}
+
+/// Releases an [`EchoOwnedBytes`] buffer across C-ABI for non-Rust consumers (Dart/C/Swift).
+///
+/// # Safety
+/// `owned` must be null or a valid writable pointer to an [`EchoOwnedBytes`] struct.
+#[no_mangle]
+pub unsafe extern "C" fn echo_owned_bytes_free(owned: *mut EchoOwnedBytes) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !owned.is_null() {
+            // SAFETY: Caller guarantees `owned` points to a valid `EchoOwnedBytes`; taking and
+            // replacing with `EMPTY` makes repeated calls idempotent and invokes `Drop`.
+            let taken = unsafe { ptr::replace(owned, EchoOwnedBytes::EMPTY) };
+            drop(taken);
+        }
+    }));
 }
 
 /// Lock-free asynchronous event callback registered by `echo-core` with dynamic libraries.

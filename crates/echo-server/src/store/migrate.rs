@@ -1,5 +1,5 @@
 //! Cold-store backend migration engine with batching, dry-run validation,
-//! incremental catch-up, and per-table BLAKE3 digest verification (WP-8C, `PLAN.md` §6.8).
+//! incremental catch-up, and per-table BLAKE3 digest verification (WP-8C, `PLAN_v2.1.md` §6.8).
 //!
 //! Ephemeral hot data (`otp:*`, `regticket:*`, `opaque_ke:*`, `pair:*`) is NEVER migrated.
 
@@ -45,14 +45,14 @@ pub struct MigrationReport {
     pub copied_rows: usize,
     /// `true` iff every cold table matches row count and BLAKE3 digest.
     pub verified: bool,
-    /// Confirms ephemeral hot data was intentionally skipped (`PLAN.md` §6.8).
+    /// Confirms ephemeral hot data was intentionally skipped (`PLAN_v2.1.md` §6.8).
     pub ephemeral_skipped: bool,
     /// Per-table verification details.
     pub tables: Vec<MigrationTableStats>,
 }
 
 /// Migrates all cold tables from `src` to `dst` in batches and verifies per-table
-/// row counts and BLAKE3 digests (`PLAN.md` §6.8).
+/// row counts and BLAKE3 digests (`PLAN_v2.1.md` §6.8).
 ///
 /// - When `dry_run` is `true`, validates schemas and computes pre-migration diffs without
 ///   writing any rows to `dst`.

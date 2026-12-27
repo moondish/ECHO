@@ -1,6 +1,6 @@
 //! Anti-hijacking dynamic library integrity verifier & lifecycle manager (`DynamicLibLoader`).
 //!
-//! Enforces `PLAN.md` §6.1 & §6.3:
+//! Enforces `PLAN_v2.1.md` §6.1 & §6.3:
 //! - Only loads dynamic libraries from a canonicalized application directory (anti-DLL-hijacking).
 //! - Verifies exact `BLAKE3` digest against the build manifest before marking a library ready.
 //! - Loads ONLY the 3 startup-required libraries (`Crypto`, `Storage`, `Net`) at boot;

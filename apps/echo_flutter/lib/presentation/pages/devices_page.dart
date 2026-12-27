@@ -41,6 +41,9 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     final s = ref.read(stringsProvider);
     final confirmed = await EchoPlatformServices.requestPresenceConfirmation(
       s.t('devices.qrConfirm'),
+      context: context,
+      confirmLabel: s.t('common.confirm'),
+      cancelLabel: s.t('common.cancel'),
     );
     if (!confirmed) return;
     final offer = await ref.read(echoApiProvider).createQrPairingOffer(widget.accountId);
@@ -51,6 +54,9 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     final s = ref.read(stringsProvider);
     final confirmed = await EchoPlatformServices.requestPresenceConfirmation(
       s.t('devices.revokeConfirm', {'name': device.deviceName}),
+      context: context,
+      confirmLabel: s.t('common.confirm'),
+      cancelLabel: s.t('common.cancel'),
     );
     if (!confirmed) return;
     await ref.read(echoApiProvider).revokeDevice(widget.accountId, device.deviceId);

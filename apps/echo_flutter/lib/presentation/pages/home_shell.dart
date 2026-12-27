@@ -472,7 +472,11 @@ class _HomeShellState extends ConsumerState<HomeShell> {
       _showToast(s.t('home.pasteNoImage'), isError: true);
       return;
     }
-    await _sendAttachmentFile(accountId, conv, tempPng, '');
+    try {
+      await _sendAttachmentFile(accountId, conv, tempPng, '');
+    } finally {
+      await EchoDesktopUtils.deleteTempFileQuietly(tempPng);
+    }
   }
 
   Future<void> _sendAttachmentFile(

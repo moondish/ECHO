@@ -53,6 +53,11 @@ class _AuthPageState extends ConsumerState<AuthPage> {
 
   @override
   void dispose() {
+    _loginPassCtrl.clear();
+    _regPassCtrl.clear();
+    _regPassConfirmCtrl.clear();
+    _recPassCtrl.clear();
+    _recMnemonicCtrl.clear();
     _loginIdCtrl.dispose();
     _loginPassCtrl.dispose();
     _regUserCtrl.dispose();
@@ -97,6 +102,7 @@ class _AuthPageState extends ConsumerState<AuthPage> {
       _loginPassCtrl.clear();
       await _completeSignIn(acc);
     } on Object catch (e) {
+      _loginPassCtrl.clear();
       setState(() => _error = _formatErr(e));
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -127,6 +133,8 @@ class _AuthPageState extends ConsumerState<AuthPage> {
         _mnemonicConfirmed = false;
       });
     } on Object catch (e) {
+      _regPassCtrl.clear();
+      _regPassConfirmCtrl.clear();
       setState(() => _error = _formatErr(e));
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -148,6 +156,8 @@ class _AuthPageState extends ConsumerState<AuthPage> {
       _recMnemonicCtrl.clear();
       await _completeSignIn(acc);
     } on Object catch (e) {
+      _recPassCtrl.clear();
+      _recMnemonicCtrl.clear();
       setState(() => _error = _formatErr(e));
     } finally {
       if (mounted) setState(() => _busy = false);

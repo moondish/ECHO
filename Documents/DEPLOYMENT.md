@@ -226,7 +226,7 @@ flutter build apk --release          # 或 flutter build appbundle --release
 
 客户端 **设置 → 组网与电源策略** 中：
 
-1. **拓扑策略**：保持 `Auto`，或手动选择 `MeshMultiHop` / `Tree` / `Hybrid`（见 [PLAN.md §7.4](./PLAN.md#74-自适应覆盖网路由网状多跳--树状--混合拓扑)）。
+1. **拓扑策略**：保持 `Auto`，或手动选择 `MeshMultiHop` / `Tree` / `Hybrid`（见 [PLAN_v2.1.md §7.4](./PLAN_v2.1.md#74-自适应覆盖网路由网状多跳--树状--混合拓扑)）。
 2. 勾选 **自愿加入全网公共打洞** / **自愿开放公共中继**（仅转发 ECHO 内部加密帧，绝不作为外网出口代理）。
 3. 7x24h 常驻主机可勾选 **跳过 20 分钟稳定度预热**。
 4. 勾选 **`Uncapped / Power-User Override`** 解除默认家用光猫保护上限（`128~256` 并发槽位 / `30 次/秒` / 树扇出 `16`），由系统 `ulimit -n` 与物理上行带宽决定承载能力。

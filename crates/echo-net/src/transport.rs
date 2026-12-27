@@ -8,7 +8,7 @@ use echo_proto::{EchoFrameV2, StreamType};
 
 use crate::error::NetError;
 
-/// Strict 4-level QUIC stream priority per `PLAN.md` §7.2.
+/// Strict 4-level QUIC stream priority per `PLAN_v2.1.md` §7.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum StreamPriority {

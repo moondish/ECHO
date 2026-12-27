@@ -28,7 +28,7 @@ pub struct PowerRuntimeState {
     pub on_wifi_or_ethernet: bool,
 }
 
-/// Four-tier user-controlled power & Mesh collaboration policy per `PLAN.md` §4.2.
+/// Four-tier user-controlled power & Mesh collaboration policy per `PLAN_v2.1.md` §4.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum MobilePowerMeshPolicy {
     /// Extreme battery saver: heartbeat only in foreground, pure leaf node.
@@ -115,7 +115,7 @@ impl MobilePowerMeshPolicy {
     }
 }
 
-/// Three-tier hole-punching & relay pool visibility boundary per `PLAN.md` §4.2.
+/// Three-tier hole-punching & relay pool visibility boundary per `PLAN_v2.1.md` §4.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayPoolTier {
     /// Tier 1: Fixed 24/7 community `echo-server --public-rendezvous` bootstrap pool.

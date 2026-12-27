@@ -1,5 +1,5 @@
 //! Local `127.0.0.1` HTTP Range media streaming server protected by 256-bit CSPRNG
-//! single-session path tokens (`PLAN.md` §3.5 / `WP-7A`).
+//! single-session path tokens (`PLAN_v2.1.md` §3.5 / `WP-7A`).
 //!
 //! Large encrypted video/audio files are decrypted on-demand from [`EncryptedChunkStore`] without
 //! ever Base64-encoding or copying entire media blobs into the Dart heap.
@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use echo_core::serve_media_uri;
 use echo_storage::EncryptedChunkStore;
@@ -16,8 +17,13 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use zeroize::Zeroize;
 
 use crate::api::BridgeError;
+
+const GRANT_TTL: Duration = Duration::from_secs(2 * 3600);
+const MAX_ACTIVE_GRANTS: usize = 256;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Active single-session loopback stream grant bound to a 256-bit random URL token.
 #[derive(Debug, Clone)]
@@ -33,6 +39,13 @@ struct GrantEntry {
     token_bytes: [u8; 32],
     chunk_id: String,
     store: Arc<EncryptedChunkStore>,
+    expires_at: Instant,
+}
+
+impl Drop for GrantEntry {
+    fn drop(&mut self) {
+        self.token_bytes.zeroize();
+    }
 }
 
 /// Process-local `127.0.0.1` ephemeral HTTP/1.1 Range server for `media_kit` playback.
@@ -40,7 +53,13 @@ struct GrantEntry {
 pub struct LoopbackMediaServer {
     addr: SocketAddr,
     grants: Arc<Mutex<HashMap<String, GrantEntry>>>,
-    _task: JoinHandle<()>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for LoopbackMediaServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl LoopbackMediaServer {
@@ -70,7 +89,7 @@ impl LoopbackMediaServer {
         Ok(Self {
             addr,
             grants,
-            _task: task,
+            task,
         })
     }
 
@@ -95,18 +114,31 @@ impl LoopbackMediaServer {
         let token_hex = encode_hex(&token_bytes);
         let url = format!("http://{}/media/{token_hex}/{chunk_id}", self.addr);
 
+        let now = Instant::now();
         let mut map = self
             .grants
             .lock()
             .map_err(|_| BridgeError::Internal("grants lock poisoned".into()))?;
+        map.retain(|_, g| g.expires_at > now);
+        if map.len() >= MAX_ACTIVE_GRANTS {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, g)| g.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
         map.insert(
             token_hex.clone(),
             GrantEntry {
                 token_bytes,
                 chunk_id,
                 store,
+                expires_at: now + GRANT_TTL,
             },
         );
+        token_bytes.zeroize();
 
         Ok(MediaStreamGrant {
             url,
@@ -129,9 +161,9 @@ async fn handle_http_request(
     grants: Arc<Mutex<HashMap<String, GrantEntry>>>,
 ) -> Result<(), BridgeError> {
     let mut buf = vec![0u8; 4096];
-    let n = stream
-        .read(&mut buf)
+    let n = tokio::time::timeout(HTTP_IO_TIMEOUT, stream.read(&mut buf))
         .await
+        .map_err(|_| BridgeError::Io("loopback http read timeout".into()))?
         .map_err(|e| BridgeError::Io(e.to_string()))?;
     if n == 0 {
         return Ok(());
@@ -170,13 +202,15 @@ async fn handle_http_request(
         return Ok(());
     };
 
+    let now = Instant::now();
     let matched: Option<(Arc<EncryptedChunkStore>, String)> = {
-        let map = grants
+        let mut map = grants
             .lock()
             .map_err(|_| BridgeError::Internal("grants lock poisoned".into()))?;
+        map.retain(|_, g| g.expires_at > now);
         map.get(token_hex).and_then(|entry| {
             let token_ok = bool::from(entry.token_bytes.ct_eq(&provided_bytes));
-            let chunk_ok = entry.chunk_id == chunk_id;
+            let chunk_ok = entry.chunk_id == chunk_id && entry.expires_at > now;
             if token_ok && chunk_ok {
                 Some((Arc::clone(&entry.store), entry.chunk_id.clone()))
             } else {

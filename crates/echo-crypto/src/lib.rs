@@ -678,4 +678,80 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn wp12a_keypool_reseal_unique_nonces_and_enclave_munlock_no_leak() {
+        use crate::enclave::{LockedSecretBuf, SecretBytes32};
+        use crate::keypool::ComponentKeyPool;
+        use crate::multi_select::{MultiSelectPolicy, PolicyTemplate};
+
+        // 1. Repeated seal_to_bytes under the SAME wrap_key must yield distinct ciphertexts (no nonce reuse).
+        let policy = MultiSelectPolicy::from_template(PolicyTemplate::Balanced).ok();
+        assert!(policy.is_some());
+        let Some(policy) = policy else { return };
+        let pool = ComponentKeyPool::generate_full_for_build("dev-a", policy, true).ok();
+        assert!(pool.is_some());
+        let Some(pool) = pool else { return };
+        let wrap = SecretBytes32([0x5Au8; 32]);
+        let s1 = pool.seal_to_bytes(&wrap).ok();
+        let s2 = pool.seal_to_bytes(&wrap).ok();
+        assert!(s1.is_some() && s2.is_some());
+        if let (Some(s1), Some(s2)) = (s1, s2) {
+            assert_eq!(&s1[..4], b"EKP2");
+            assert_ne!(s1, s2, "re-sealing keypool must use fresh random salt/nonce");
+            assert!(ComponentKeyPool::open_from_bytes(&s1, &wrap).is_ok());
+            assert!(ComponentKeyPool::open_from_bytes(&s2, &wrap).is_ok());
+        }
+
+        // 2. Allocating and dropping many LockedSecretBuf instances must munlock/munmap cleanly.
+        for i in 0..256u16 {
+            let buf = LockedSecretBuf::new(vec![(i & 0xFF) as u8; 1024]);
+            assert_eq!(buf.as_slice().len(), 1024);
+        }
+    }
+
+    #[test]
+    fn wp12a_ratchet_rejects_forged_packet_without_corrupting_state_and_binds_headers() {
+        let suite = ResolvedSuite::from_preset(CryptoPreset::EchoBalanced).ok();
+        assert!(suite.is_some());
+        let Some(suite) = suite else { return };
+        let pair = generate_prekey_bundle(suite).ok();
+        assert!(pair.is_some());
+        let Some((bob_bundle, bob_secrets)) = pair else { return };
+
+        let init = SpqrSession::initiate_pqxdh(&bob_bundle, b"hello", b"conv-1").ok();
+        assert!(init.is_some());
+        let Some((mut alice, init_msg)) = init else { return };
+        let resp = SpqrSession::respond_pqxdh(&bob_secrets, &init_msg, b"conv-1").ok();
+        assert!(resp.is_some());
+        let Some((mut bob, pt0)) = resp else { return };
+        assert_eq!(pt0, b"hello");
+
+        // Send a legitimate packet from Alice, then tamper with `next_pq_pk` / `dh_pub` / ciphertext
+        let valid_pkt = alice.encrypt(b"secret-2", b"conv-1").ok();
+        assert!(valid_pkt.is_some());
+        let Some(valid_pkt) = valid_pkt else { return };
+
+        let mut forged = valid_pkt.clone();
+        forged.dh_pub = [0x11u8; 32];
+        assert!(
+            bob.decrypt(&forged, b"conv-1").is_err(),
+            "forged packet must fail AEAD"
+        );
+        // Session state must remain intact so the real packet still decrypts cleanly!
+        let dec = bob.decrypt(&valid_pkt, b"conv-1").ok();
+        assert_eq!(dec.as_deref(), Some(b"secret-2".as_slice()));
+
+        // Low-order X25519 key must be rejected by combiner
+        let mut bad_pk = bob_bundle.signed_prekey_pk.clone();
+        bad_pk.classical_pk = [0u8; 32];
+        assert!(hybrid_kem_encaps(&suite, &bad_pk).is_err());
+
+        // Vault backup Argon2id parameter DoS bounds must be enforced
+        let mnemonic = generate_recovery_mnemonic_24().ok();
+        assert!(mnemonic.is_some());
+        let Some(mnemonic) = mnemonic else { return };
+        assert!(seal_vault_backup_with_params("a@n", b"pw", &mnemonic, b"sk", 128, 1, 1).is_err());
+        assert!(seal_vault_backup_with_params("a@n", b"pw", &mnemonic, b"sk", u32::MAX, 1, 1).is_err());
+    }
 }

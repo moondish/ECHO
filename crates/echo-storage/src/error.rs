@@ -22,6 +22,10 @@ pub enum StorageError {
     #[error("sqlcipher error: {0}")]
     SqlCipher(#[from] rusqlite::Error),
 
+    /// Group-commit transaction begin/commit failure propagated to all queued batch waiters.
+    #[error("sqlcipher transaction commit failed: {0}")]
+    CommitFailed(String),
+
     /// Filesystem I/O error.
     #[error("filesystem io error: {0}")]
     Io(#[from] std::io::Error),
@@ -38,7 +42,9 @@ impl From<&StorageError> for EchoStatus {
             StorageError::InvalidHandle => EchoStatus::ErrInvalidHandle,
             StorageError::NotFound(_) => EchoStatus::ErrNotFound,
             StorageError::IntegrityFailed(_) => EchoStatus::ErrCryptoVerifyFailed,
-            StorageError::SqlCipher(_) | StorageError::Io(_) => EchoStatus::ErrStorageIo,
+            StorageError::SqlCipher(_)
+            | StorageError::CommitFailed(_)
+            | StorageError::Io(_) => EchoStatus::ErrStorageIo,
         }
     }
 }

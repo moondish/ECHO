@@ -1,5 +1,5 @@
 //! Dual-tier server persistence (`ServerStore` cold tier + `HotStore` ephemeral/cache tier)
-//! implementing ECHO v2.1 Work Packages WP-8A, WP-8B, and WP-8C (`PLAN.md` §6).
+//! implementing ECHO v2.1 Work Packages WP-8A, WP-8B, and WP-8C (`PLAN_v2.1.md` §6).
 
 pub mod mariadb;
 pub mod memory_hot;
@@ -15,7 +15,7 @@ use tokio::sync::broadcast;
 
 use crate::auth::ServerError;
 
-/// Cold-storage backend selector (`PLAN.md` §6.3, §6.7).
+/// Cold-storage backend selector (`PLAN_v2.1.md` §6.3, §6.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum StoreBackend {
@@ -26,7 +26,7 @@ pub enum StoreBackend {
     MariadbRedis,
 }
 
-/// Optional email deduplication mode (`PLAN.md` §6.5, §6.7).
+/// Optional email deduplication mode (`PLAN_v2.1.md` §6.5, §6.7).
 ///
 /// Defaults to [`EmailDedupMode::Off`] to preserve strict zero-retention anonymity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -113,6 +113,9 @@ fn default_pow_difficulty_bits() -> u8 {
     DEFAULT_POW_DIFFICULTY_BITS
 }
 
+/// Maximum allowed federated UID byte length (prevents PoW/DB memory DoS).
+pub const MAX_UID_LEN: usize = 255;
+
 /// Validates and extracts the **strictly case-sensitive** local username part from a federated UID.
 ///
 /// Examples:
@@ -120,9 +123,13 @@ fn default_pow_difficulty_bits() -> u8 {
 /// - `"alice@localhost:7443"` -> `Ok("alice")` (distinct from `"Alice"`)
 /// - `"Alice@127.0.0.1"` -> `Ok("Alice")` (same local part as `"Alice@127.0.0.1:7443"`)
 pub fn extract_uid_local_part(uid: &str) -> Result<&str, ServerError> {
-    if uid.is_empty() || uid.trim() != uid || uid.chars().any(char::is_whitespace) {
+    if uid.is_empty()
+        || uid.len() > MAX_UID_LEN
+        || uid.trim() != uid
+        || uid.chars().any(char::is_whitespace)
+    {
         return Err(ServerError::InvalidRequest(format!(
-            "invalid uid '{uid}': must not be empty or contain whitespace"
+            "invalid uid: must be 1..={MAX_UID_LEN} bytes without whitespace"
         )));
     }
     if let Some((local, host)) = uid.split_once('@') {
@@ -193,7 +200,7 @@ impl AuthStoreConfig {
     }
 }
 
-/// Complete `echo-server.toml` persistence & authentication configuration (`PLAN.md` §6.7).
+/// Complete `echo-server.toml` persistence & authentication configuration (`PLAN_v2.1.md` §6.7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct StoreConfig {
     /// Active persistence backend (`"sqlite"` or `"mariadb_redis"`).
@@ -217,7 +224,7 @@ impl StoreConfig {
         Self::from_toml_str(&content)
     }
 
-    /// Parses an `echo-server.toml` document matching `PLAN.md` §6.7.
+    /// Parses an `echo-server.toml` document matching `PLAN_v2.1.md` §6.7.
     ///
     /// Supports `[store]`, `[store.sqlite]`, `[store.mariadb]`, `[store.redis]`, and `[auth]`
     /// sections, `#` comments, strings with `${ENV_VAR}` expansion, integers, booleans,
@@ -648,7 +655,7 @@ pub struct AuditEventRecord {
     pub at: u64,
 }
 
-/// Single-transaction registration bootstrap payload (`PLAN.md` §5.2).
+/// Single-transaction registration bootstrap payload (`PLAN_v2.1.md` §5.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountBootstrapRequest {
     /// Account root identity row.
@@ -877,7 +884,7 @@ fn digest_rows<T>(
     }
 }
 
-/// Computes the domain-separated BLAKE3 digest of a raw session token (`PLAN.md` §6.4).
+/// Computes the domain-separated BLAKE3 digest of a raw session token (`PLAN_v2.1.md` §6.4).
 pub fn hash_session_token(raw_token: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"ECHO-v2.1-SESSION-TOKEN");
@@ -910,7 +917,7 @@ pub fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Forbidden column names that MUST NEVER appear in any cold persistence table (`PLAN.md` §6.4).
+/// Forbidden column names that MUST NEVER appear in any cold persistence table (`PLAN_v2.1.md` §6.4).
 pub const FORBIDDEN_COLD_COLUMNS: &[&str] = &[
     "email",
     "email_plain",
@@ -940,8 +947,8 @@ pub fn validate_zero_sensitive_columns(
     Ok(())
 }
 
-/// Ephemeral key prefixes that MUST NEVER be written to persistent storage (`PLAN.md` §6.5).
-pub const EPHEMERAL_KEY_PREFIXES: &[&str] = &["otp:", "regticket:", "opaque_ke:", "pair:"];
+/// Ephemeral key prefixes that MUST NEVER be written to persistent storage (`PLAN_v2.1.md` §6.5).
+pub const EPHEMERAL_KEY_PREFIXES: &[&str] = &["otp:", "regticket:", "opaque_ke:", "pair:", "pow:"];
 
 /// Returns `true` if `key` belongs to the strictly non-persistent ephemeral namespace.
 pub fn is_ephemeral_key(key: &str) -> bool {
@@ -980,6 +987,13 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
 
     /// Lists all active (non-revoked) devices belonging to `uid`.
     fn list_devices(&self, uid: &str) -> Result<Vec<DeviceRecord>, ServerError>;
+
+    /// Looks up the owning `uid` of a non-revoked `device_id`.
+    fn get_device_uid(&self, device_id: &str) -> Result<Option<String>, ServerError>;
+
+    /// Purges expired `mailbox_envelopes` (`expire_at <= now_ms`) and expired `session_tokens`
+    /// (`expires_at <= now_ms`), returning the total number of purged rows.
+    fn purge_expired(&self, now_ms: u64) -> Result<usize, ServerError>;
 
     /// Atomically revokes a device in a single transaction:
     /// inserts into `device_revocations`, deletes all `session_tokens` for `device_id`,
@@ -1084,7 +1098,7 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// Unified hot-data tier abstraction with strict ephemeral/cache isolation (`PLAN.md` §6.5).
+/// Unified hot-data tier abstraction with strict ephemeral/cache isolation (`PLAN_v2.1.md` §6.5).
 pub trait HotStore: Send + Sync + std::fmt::Debug {
     /// Stores an ephemeral value (`otp:*`, `regticket:*`, `opaque_ke:*`, `pair:*`) with TTL.
     ///

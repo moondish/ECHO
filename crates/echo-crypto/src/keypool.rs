@@ -11,8 +11,8 @@ use echo_proto::models::{ComponentKeyEntry, MultiHello};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::aead::{aead_open, aead_seal};
-use crate::enclave::SecretBytes32;
+use crate::aead::{aead_open, aead_seal, kdf_derive_32};
+use crate::enclave::{csprng_fill, SecretBytes32};
 use crate::error::CryptoError;
 use crate::multi_select::{
     component_kem_keygen, component_sig_keygen, multi_kem_decaps, multi_kem_encaps,
@@ -251,9 +251,36 @@ impl ComponentKeyPool {
             }
         };
 
-        // Replenish pool with fresh component KEM keypairs for future handshakes while
-        // handing `owned_kps` to the session so the initiator's first interleaved rotation
-        // decapsulates cleanly against the prekeys it already knows.
+        let mut session = match MultiSelectRatchetSession::from_shared_secret(
+            init.policy.clone(),
+            ss_combined,
+            false,
+            owned_kps,
+            init.initiator_ratchet_pks.clone(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                // owned_kps already consumed; cannot fail after ensure_all_implemented except KDF error
+                return Err(e);
+            }
+        };
+
+        // Authenticate & decrypt the first packet BEFORE replenishing/replacing our published
+        // PreKeys — prevents an unauthenticated bogus init packet from wiping our PreKey pool!
+        let first_pt = match session.decrypt(&init.first_packet, aad_context) {
+            Ok(pt) => pt,
+            Err(e) => {
+                let mut restored = session.into_local_ratchet_kps();
+                for (alg, kid) in meta {
+                    if let Some(kp) = restored.remove(&alg) {
+                        self.kem_keys.insert(alg, (kid, kp));
+                    }
+                }
+                return Err(e);
+            }
+        };
+
+        // Replenish pool ONLY after AEAD authentication succeeds.
         for (alg, _) in meta {
             let fresh = component_kem_keygen(alg)?;
             let kid = self.next_key_id;
@@ -261,14 +288,6 @@ impl ComponentKeyPool {
             self.kem_keys.insert(alg, (kid, fresh));
         }
 
-        let mut session = MultiSelectRatchetSession::from_shared_secret(
-            init.policy.clone(),
-            ss_combined,
-            false,
-            owned_kps,
-            init.initiator_ratchet_pks.clone(),
-        )?;
-        let first_pt = session.decrypt(&init.first_packet, aad_context)?;
         Ok((session, first_pt))
     }
 
@@ -350,16 +369,35 @@ impl ComponentKeyPool {
             serde_json::to_vec(&payload)
                 .map_err(|e| CryptoError::InvalidArg(format!("serialize keypool failed: {e}")))?,
         );
-        aead_seal(
+        // v2.2 salted format: `b"EKP2" || salt[32] || ciphertext` guarantees a unique
+        // `(key, nonce)` per seal even when re-sealing an updated pool under the same `wrap_key`.
+        let mut salt = [0u8; 32];
+        csprng_fill(&mut salt)?;
+        let per_seal_key = kdf_derive_32(
+            KdfMode::HkdfBlake3,
+            "ECHO-v2.2-SEALED-KEYPOOL-KEY",
+            wrap_key.as_bytes(),
+            &salt,
+        )?;
+        let mut aad = Vec::with_capacity(64);
+        aad.extend_from_slice(b"ECHO-v2.2-SEALED-KEYPOOL|");
+        aad.extend_from_slice(&salt);
+        let ct = aead_seal(
             AeadMode::XChaCha20Poly1305,
             KdfMode::HkdfBlake3,
-            wrap_key,
-            b"ECHO-v2.1-SEALED-KEYPOOL",
+            &per_seal_key,
+            &aad,
             &encoded,
-        )
+        )?;
+        let mut out = Vec::with_capacity(4 + 32 + ct.len());
+        out.extend_from_slice(b"EKP2");
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&ct);
+        Ok(out)
     }
 
     /// Opens a previously sealed [`ComponentKeyPool`] using `wrap_key`.
+    /// Supports both v2.2 salted (`EKP2`) and legacy v2.1 blobs for seamless migration.
     pub fn open_from_bytes(sealed: &[u8], wrap_key: &SecretBytes32) -> Result<Self, CryptoError> {
         #[derive(Deserialize)]
         struct OwnedKeyPoolPayload {
@@ -370,13 +408,34 @@ impl ComponentKeyPool {
             capabilities: PeerCapabilities,
         }
 
-        let pt = Zeroizing::new(aead_open(
-            AeadMode::XChaCha20Poly1305,
-            KdfMode::HkdfBlake3,
-            wrap_key,
-            b"ECHO-v2.1-SEALED-KEYPOOL",
-            sealed,
-        )?);
+        let pt = if sealed.len() > 36 && &sealed[..4] == b"EKP2" {
+            let salt = &sealed[4..36];
+            let ct = &sealed[36..];
+            let per_seal_key = kdf_derive_32(
+                KdfMode::HkdfBlake3,
+                "ECHO-v2.2-SEALED-KEYPOOL-KEY",
+                wrap_key.as_bytes(),
+                salt,
+            )?;
+            let mut aad = Vec::with_capacity(64);
+            aad.extend_from_slice(b"ECHO-v2.2-SEALED-KEYPOOL|");
+            aad.extend_from_slice(salt);
+            Zeroizing::new(aead_open(
+                AeadMode::XChaCha20Poly1305,
+                KdfMode::HkdfBlake3,
+                &per_seal_key,
+                &aad,
+                ct,
+            )?)
+        } else {
+            Zeroizing::new(aead_open(
+                AeadMode::XChaCha20Poly1305,
+                KdfMode::HkdfBlake3,
+                wrap_key,
+                b"ECHO-v2.1-SEALED-KEYPOOL",
+                sealed,
+            )?)
+        };
         let parsed: OwnedKeyPoolPayload = serde_json::from_slice(&pt)
             .map_err(|e| CryptoError::InvalidArg(format!("parse sealed keypool failed: {e}")))?;
 

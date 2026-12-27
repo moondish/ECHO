@@ -1,5 +1,5 @@
 //! High-load Redis [`HotStore`] implementation with strict ephemeral/cache isolation
-//! and cross-instance Pub/Sub revocation broadcasts (WP-8B, `PLAN.md` §6.5–§6.6).
+//! and cross-instance Pub/Sub revocation broadcasts (WP-8B, `PLAN_v2.1.md` §6.5–§6.6).
 //!
 //! Security invariants enforced at startup (`DEPLOYMENT.md` §1.3):
 //! - `ephemeral_url` MUST be distinct from cache `url`.
@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 use crate::auth::ServerError;
 use crate::store::{is_ephemeral_key, HotStore, RedisStoreConfig};
 
-/// Canonical Redis wire commands used by the high-load hot tier (`PLAN.md` §6.5–§6.6).
+/// Canonical Redis wire commands used by the high-load hot tier (`PLAN_v2.1.md` §6.5–§6.6).
 #[derive(Debug, Clone, Copy)]
 pub struct RedisProtocolCommands;
 
@@ -27,7 +27,7 @@ impl RedisProtocolCommands {
     pub const CONFIG_GET_SAVE: &'static [&'static str] = &["CONFIG", "GET", "save"];
     /// Startup non-persistence probe for `ephemeral_url` AOF logging.
     pub const CONFIG_GET_APPENDONLY: &'static [&'static str] = &["CONFIG", "GET", "appendonly"];
-    /// Revocation Pub/Sub channel name (`PLAN.md` §6.5).
+    /// Revocation Pub/Sub channel name (`PLAN_v2.1.md` §6.5).
     pub const REVOCATION_CHANNEL: &'static str = "chan:revocation";
     /// Atomic read-and-delete command for one-time ephemeral tokens (`otp:*`, `regticket:*`).
     pub const TAKE_EPHEMERAL_CMD: &'static str = "GETDEL";
@@ -320,6 +320,9 @@ impl HotStore for RedisHotStore {
             .map_err(|_| ServerError::Storage("redis rate_limit lock poisoned".into()))?;
         let now = Instant::now();
         let window = Duration::from_secs(window_secs.max(1));
+        if map.len() >= 4096 {
+            map.retain(|_, b| now.duration_since(b.window_start) < Duration::from_secs(3600));
+        }
         let full_key = format!("rl:{scope}:{key}");
         let bucket = map.entry(full_key).or_insert(RedisRateBucket {
             window_start: now,

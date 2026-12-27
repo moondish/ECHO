@@ -1,4 +1,4 @@
-//! QR-Code one-tap cross-device pairing & encrypted P2P history migration (`PLAN.md` §3.2):
+//! QR-Code one-tap cross-device pairing & encrypted P2P history migration (`PLAN_v2.1.md` §3.2):
 //! 1. New device generates an ephemeral `X25519 + ML-KEM-768` keypair & QR offer.
 //! 2. Old device scans QR, encapsulates a transfer secret, computes a 4-Emoji SAS code,
 //!    signs the new device's certificate with `AccountRootKey`, and encrypts history records.

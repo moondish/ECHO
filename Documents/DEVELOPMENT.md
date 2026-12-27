@@ -2,7 +2,7 @@
 
 本文档面向参与 **ECHO v2.1** 开发的开发者与 AI Agent，涵盖环境搭建、Monorepo 目录、开发工作流、动态库 C-ABI 规范、安全与性能红线、构建测试命令以及工作包推进顺序。
 
-> 总体架构见 [PLAN.md](./PLAN.md)；通信协议与路由见 [CPHelp.md](./CPHelp.md)；主题与模组见 [ThemePackageHelp.md](./ThemePackageHelp.md)；部署与打包见 [DEPLOYMENT.md](./DEPLOYMENT.md)。
+> 总体架构见 [PLAN_v2.1.md](./PLAN_v2.1.md)；通信协议与路由见 [CPHelp.md](./CPHelp.md)；主题与模组见 [ThemePackageHelp.md](./ThemePackageHelp.md)；部署与打包见 [DEPLOYMENT.md](./DEPLOYMENT.md)。
 > `apps/echo_flutter` 为仓库唯一客户端，通过 `dart:ffi` 直接调用原生 `libecho_bridge`。
 
 ---
@@ -231,4 +231,4 @@ sudo scripts/netsim/run_all.sh                       # netns 网络仿真 (CI �
 | `WP-10B` | ✅ 已完成 | `echo-crypto` / `echo-core` | 模块化分项 `ComponentKeyPool`、多选交集协商与防降级原策略双全票签名门禁 |
 | `WP-11` | ✅ 已完成 | 全局 | 全量 Rust Workspace 测试/Clippy、6 个动态库 Release 构建与零符号泄漏校验、Flutter `dart analyze` 零告警与 CI/Release 流水线 |
 
-> `WP-7A`、`WP-7B`、`WP-8A`、`WP-9A`、`WP-10A` 五条线互不冲突，可并行启动。详细 DoD 见 [PLAN.md §12.3](./PLAN.md#123-工作包总览)。
+> `WP-7A`、`WP-7B`、`WP-8A`、`WP-9A`、`WP-10A` 五条线互不冲突，可并行启动。详细 DoD 见 [PLAN_v2.1.md §12.3](./PLAN_v2.1.md#123-工作包总览)。
