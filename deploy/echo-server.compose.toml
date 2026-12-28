@@ -1,0 +1,30 @@
+# ECHO v2.2 Docker Compose High-Load Configuration (MariaDB + Redis Cache + Ephemeral Redis)
+# Mounted read-only into the `echo-server` container at `/etc/echo/echo-server.toml`.
+
+[store]
+backend = "mariadb_redis"
+
+[store.sqlite]
+path = "/var/lib/echo/echo-server.db"
+reader_pool = 4
+group_commit_ms = 10
+group_commit_max_ops = 200
+
+[store.mariadb]
+url = "mysql://echo:${ECHO_DB_PASS}@mariadb:3306/echo"
+max_connections = 64
+read_replica_urls = []
+
+[store.redis]
+url = "redis://:${ECHO_REDIS_PASS}@redis-cache:6379/0"
+# Dedicated non-persistent Redis instance (--save "" --appendonly no)
+ephemeral_url = "redis://:${ECHO_REDIS_PASS}@redis-ephemeral:6379/0"
+
+[auth]
+email_verification = false
+email_dedup = "off"
+registration_pow = "auto"
+login_pow = "auto"
+pow_difficulty_bits = 18
+registration_pow_bits = 18
+login_pow_bits = 16

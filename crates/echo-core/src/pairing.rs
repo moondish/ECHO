@@ -5,6 +5,8 @@
 //! 3. New device decapsulates, verifies matching 4-Emoji SAS, verifies root signature, and
 //!    imports the history into its local SQLCipher vault.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use echo_crypto::aead::{aead_open, aead_seal};
 use echo_crypto::combiner::{
     hybrid_kem_decaps, hybrid_kem_encaps, hybrid_kem_keygen, hybrid_sig_sign, hybrid_sig_verify,
@@ -19,10 +21,31 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 
+/// Default QR pairing offer lifetime (5 minutes).
+pub const QR_PAIRING_TTL_MS: u64 = 5 * 60 * 1000;
+
 const SAS_EMOJI_TABLE: [&str; 16] = [
     "🦊", "🐋", "🦉", "🐢", "🌵", "🌋", "🧭", "🔑",
     "🛡️", "⚡", "🌙", "🔥", "💎", "🛰️", "🎲", "⚓",
 ];
+
+const SAS_WORD_TABLE_64: [&str; 64] = [
+    "ALPHA", "AMBER", "ANCHOR", "APEX", "ARBOR", "ATLAS", "AURORA", "BEACON",
+    "BIRCH", "BLAZE", "CEDAR", "CIPHER", "CLOUD", "COBALT", "COMET", "CORAL",
+    "CREST", "DELTA", "DRIFT", "EMBER", "FALCON", "FJORD", "FLINT", "FOREST",
+    "FROST", "GAMMA", "GLACIER", "GRANITE", "HARBOR", "HAVEN", "HELIX", "HORIZON",
+    "INDIGO", "IVORY", "JADE", "KINETIC", "LAGOON", "LANTERN", "LOTUS", "LUNAR",
+    "MAPLE", "MATRIX", "MEADOW", "METEOR", "NEBULA", "NEXUS", "NOVA", "OASIS",
+    "OBSIDIAN", "ONYX", "ORBIT", "OSPRAY", "PEBBLE", "PHOENIX", "PRISM", "PULSE",
+    "QUARTZ", "RAPID", "RIDGE", "RIVER", "SIGNAL", "SOLAR", "VECTOR", "ZENITH",
+];
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Dynamic QR code payload displayed by the new device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +58,9 @@ pub struct QrPairingOffer {
     pub eph_pk: HybridKemPublicKey,
     /// BLAKE3 fingerprint of `eph_pk` for compact QR verification.
     pub pk_fingerprint: [u8; 32],
+    /// Offer expiration timestamp in Unix ms (`0` for legacy offers).
+    #[serde(default)]
+    pub expires_at_ms: u64,
 }
 
 /// Encrypted migration bundle sent from old device -> new device over P2P QUIC / relay.
@@ -68,7 +94,25 @@ pub fn compute_sas_emojis(shared_secret: &SecretBytes32, pair_id: &str) -> [&'st
     ]
 }
 
-/// Step 1 (New Device): creates an ephemeral hybrid KEM keypair and QR offer.
+/// Computes a deterministic 36-bit 6-word SAS code (`64^6 = 2^36`) for high-assurance device pairing.
+pub fn compute_sas_words_6(shared_secret: &SecretBytes32, pair_id: &str) -> [&'static str; 6] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ECHO-v2.2-QR-SAS-36BIT");
+    h.update(shared_secret.as_bytes());
+    h.update(pair_id.as_bytes());
+    let digest = h.finalize();
+    let b = digest.as_bytes();
+    [
+        SAS_WORD_TABLE_64[(b[0] & 0x3F) as usize],
+        SAS_WORD_TABLE_64[(b[1] & 0x3F) as usize],
+        SAS_WORD_TABLE_64[(b[2] & 0x3F) as usize],
+        SAS_WORD_TABLE_64[(b[3] & 0x3F) as usize],
+        SAS_WORD_TABLE_64[(b[4] & 0x3F) as usize],
+        SAS_WORD_TABLE_64[(b[5] & 0x3F) as usize],
+    ]
+}
+
+/// Step 1 (New Device): creates an ephemeral hybrid KEM keypair and QR offer with 5-minute TTL.
 pub fn create_qr_pairing_offer(
     node_host: &str,
     suite: &ResolvedSuite,
@@ -82,12 +126,13 @@ pub fn create_qr_pairing_offer(
         pair_id: Uuid::now_v7().to_string(),
         eph_pk: kp.public.clone(),
         pk_fingerprint,
+        expires_at_ms: current_unix_ms().saturating_add(QR_PAIRING_TTL_MS),
     };
     Ok((offer, kp))
 }
 
-/// Step 2 (Old Device): scans `offer`, authorizes `new_device_id` with `root_sig_kp`,
-/// encrypts `history`, and returns `(transfer_bundle, 4_emoji_sas)`.
+/// Step 2 (Old Device): verifies `offer` fingerprint and TTL, authorizes `new_device_id` with
+/// `root_sig_kp`, encrypts `history`, and returns `(transfer_bundle, 4_emoji_sas)`.
 pub fn approve_qr_pairing(
     account_id: &str,
     new_device_id: &str,
@@ -96,6 +141,18 @@ pub fn approve_qr_pairing(
     offer: &QrPairingOffer,
     history: &[StoredMessage],
 ) -> Result<(QrPairingTransfer, [&'static str; 4]), CoreError> {
+    if offer.expires_at_ms > 0 && current_unix_ms() > offer.expires_at_ms {
+        return Err(CoreError::InvalidArg("QR pairing offer has expired".into()));
+    }
+    let pk_bytes = serde_json::to_vec(&offer.eph_pk)
+        .map_err(|e| CoreError::InvalidArg(format!("serialize eph_pk failed: {e}")))?;
+    let actual_fp = *blake3::hash(&pk_bytes).as_bytes();
+    if actual_fp != offer.pk_fingerprint {
+        return Err(CoreError::IntegrityFailed(
+            "QR pairing offer pk_fingerprint mismatch".into(),
+        ));
+    }
+
     let (kem_ct, transfer_key) = hybrid_kem_encaps(suite, &offer.eph_pk)?;
     let sas = compute_sas_emojis(&transfer_key, &offer.pair_id);
 
@@ -160,4 +217,62 @@ pub fn complete_qr_pairing(
     let history: Vec<StoredMessage> = serde_json::from_slice(&pt)
         .map_err(|e| CoreError::InvalidArg(format!("decode history failed: {e}")))?;
     Ok((history, sas))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use echo_crypto::combiner::hybrid_sig_keygen;
+    use echo_proto::models::CryptoPreset;
+
+    #[test]
+    fn wp13_qr_pairing_enforces_ttl_fingerprint_and_sas_36bit() {
+        let Ok(suite) = ResolvedSuite::from_preset(CryptoPreset::EchoBalanced) else {
+            return;
+        };
+        let Ok(root_kp) = hybrid_sig_keygen(suite.pq_sig) else {
+            return;
+        };
+        let Ok((mut offer, eph_kp)) = create_qr_pairing_offer("node.echo.local", &suite) else {
+            return;
+        };
+
+        // Tampered pk_fingerprint rejected.
+        let orig_fp = offer.pk_fingerprint;
+        offer.pk_fingerprint[0] ^= 0xFF;
+        assert!(matches!(
+            approve_qr_pairing("alice", "dev-2", &suite, &root_kp, &offer, &[]),
+            Err(CoreError::IntegrityFailed(_))
+        ));
+        offer.pk_fingerprint = orig_fp;
+
+        // Expired offer rejected.
+        let orig_exp = offer.expires_at_ms;
+        offer.expires_at_ms = 1;
+        assert!(matches!(
+            approve_qr_pairing("alice", "dev-2", &suite, &root_kp, &offer, &[]),
+            Err(CoreError::InvalidArg(_))
+        ));
+        offer.expires_at_ms = orig_exp;
+
+        // Valid roundtrip succeeds and 36-bit SAS matches.
+        let Ok((transfer, sas_old)) =
+            approve_qr_pairing("alice", "dev-2", &suite, &root_kp, &offer, &[])
+        else {
+            return;
+        };
+        let Ok((hist, sas_new)) =
+            complete_qr_pairing("alice", &suite, &root_kp.public, &eph_kp, &transfer)
+        else {
+            return;
+        };
+        assert!(hist.is_empty());
+        assert_eq!(sas_old, sas_new);
+
+        let shared = SecretBytes32([0x7Au8; 32]);
+        assert_eq!(
+            compute_sas_words_6(&shared, &offer.pair_id).len(),
+            6
+        );
+    }
 }

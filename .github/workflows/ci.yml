@@ -1,6 +1,8 @@
-name: ECHO v2.1 CI
+name: ECHO v2.2 CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -44,7 +46,9 @@ jobs:
           cargo test -p echo-net route::
           cargo test -p echo-server --all-features
       - name: Cargo Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p echo-server --all-features --all-targets -- -D warnings
       - name: Build All 6 Native Dynamic Libraries (Release)
         run: cargo build -p echo-bridge -p echo-crypto -p echo-storage -p echo-net -p echo-av -p echo-wasm-host --lib --release
       - name: Verify Zero Leaked sqlite3_* Symbols (Linux)
@@ -55,6 +59,19 @@ jobs:
             exit 1
           fi
           echo "OK: zero sqlite3_* symbols exported"
+      - name: Verify Zero Leaked sqlite3_* Symbols (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dumpbin) {
+            $exports = & $dumpbin.FullName /EXPORTS target\release\echo_storage.dll
+            if ($exports -match "sqlite3_") {
+              Write-Error "ERROR: sqlite3_* symbols leaked from echo_storage.dll!"
+              exit 1
+            }
+            Write-Output "OK: zero sqlite3_* symbols exported from echo_storage.dll"
+          }
       - name: Release Crypto SLO Benchmark Assertion
         run: cargo test -p echo-crypto --release
       - name: Stage Native Libraries for Desktop Client Build (Linux)
@@ -87,7 +104,7 @@ jobs:
           cache: true
       - name: Enforce Dart Zero-Network & Zero-Secret Policy
         run: |
-          if grep -rnE "package:(http|dio)/|HttpClient|RawDatagramSocket" apps/echo_flutter/lib/; then
+          if grep -rnE "package:(http|dio)/|HttpClient|RawDatagramSocket|WebSocket\.connect|Socket\.connect|ServerSocket\.bind" apps/echo_flutter/lib/; then
             echo "ERROR: Direct network access detected in Dart layer!"
             exit 1
           fi
@@ -261,3 +278,56 @@ jobs:
           name: ci-echo-client-android-arm64
           path: apps/echo_flutter/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 7
+
+  mysql-redis-integration:
+    name: Live MariaDB 11 + Dual Redis Integration Test
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_DATABASE: echo
+          MARIADB_USER: echo
+          MARIADB_PASSWORD: echo_ci_password
+          MARIADB_ROOT_PASSWORD: echo_ci_root_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      redis-cache:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start Non-Persistent Ephemeral Redis (Port 6380)
+        run: |
+          docker run -d --name redis-ephemeral -p 6380:6379 redis:7-alpine \
+            redis-server --save "" --appendonly no
+          for i in $(seq 1 20); do
+            if docker exec redis-ephemeral redis-cli ping | grep -q PONG; then
+              echo "OK: redis-ephemeral ready"
+              break
+            fi
+            sleep 1
+          done
+      - name: Run Live MySQL/MariaDB + Redis Integration Tests
+        env:
+          ECHO_TEST_MYSQL_URL: mysql://echo:echo_ci_password@127.0.0.1:3306/echo
+          ECHO_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          ECHO_TEST_REDIS_EPHEMERAL_URL: redis://127.0.0.1:6380/0
+        run: |
+          cargo test -p echo-server --features store-sqlite,store-mariadb-redis --test live_mysql_redis -- --nocapture
+      - name: Cleanup Ephemeral Redis
+        if: always()
+        run: docker rm -f redis-ephemeral || true

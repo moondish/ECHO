@@ -129,6 +129,43 @@ pub fn migrate_store_incremental(
     })
 }
 
+/// Performs an incremental catch-up migration with **per-queue mailbox sequence cursors**
+/// (`WP-15`), avoiding the global `since_mailbox_seq` blind spot where a low-traffic queue
+/// could miss envelopes while another high-traffic queue advanced ahead.
+pub fn migrate_store_incremental_with_cursors(
+    src: &dyn ServerStore,
+    dst: &dyn ServerStore,
+    since_updated_at: u64,
+    queue_cursors: &HashMap<Vec<u8>, u64>,
+    dry_run: bool,
+) -> Result<MigrationReport, ServerError> {
+    let mut delta = src.export_snapshot(Some(since_updated_at), Some(0))?;
+    delta.mailbox_envelopes.retain(|env| {
+        let cursor = queue_cursors.get(&env.queue_id).copied().unwrap_or(0);
+        env.mailbox_seq > cursor
+    });
+
+    let mut copied_rows = 0usize;
+    if !dry_run {
+        copied_rows = apply_snapshot_in_batches(dst, &delta, DEFAULT_MIGRATION_BATCH_SIZE)?;
+    }
+
+    let src_digests = src.table_row_counts_and_digests()?;
+    let dst_digests = dst.table_row_counts_and_digests()?;
+    let (tables, verified) = compare_digests(&src_digests, &dst_digests);
+
+    Ok(MigrationReport {
+        source_backend: src.backend_name().to_owned(),
+        target_backend: dst.backend_name().to_owned(),
+        dry_run,
+        incremental: true,
+        copied_rows,
+        verified,
+        ephemeral_skipped: true,
+        tables,
+    })
+}
+
 fn apply_snapshot_in_batches(
     dst: &dyn ServerStore,
     snap: &ColdSnapshot,

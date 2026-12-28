@@ -176,6 +176,12 @@ impl ResolvedSuite {
             .pq_kems
             .first()
             .ok_or_else(|| CryptoError::InvalidArg("pq_kems must specify at least 1 PQC KEM".into()))?;
+        if spec.pq_kems.len() > 1 {
+            return Err(CryptoError::Unsupported(format!(
+                "multiple pq_kems {:?} require MultiSelectPolicy instead of single-KEM CustomMix",
+                spec.pq_kems
+            )));
+        }
         let pq_kem = match first_pq.as_str() {
             "ML-KEM-512" => PqKem::MlKem512,
             "ML-KEM-768" => PqKem::MlKem768,

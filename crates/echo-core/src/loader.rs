@@ -11,10 +11,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use echo_ffi_abi::{EchoLibInfo, EchoStatus, ECHO_ABI_VERSION};
+use libloading::Library;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::DynamicLibKind;
+
+type AbiVersionFn = unsafe extern "C" fn(*mut EchoLibInfo) -> EchoStatus;
 
 /// Build-time manifest entry binding a dynamic library to its expected `BLAKE3` hex digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,11 +30,21 @@ pub struct LibManifestEntry {
 }
 
 /// Verified dynamic library loader tracking startup vs. lazy-loaded library states.
-#[derive(Debug)]
 pub struct DynamicLibLoader {
     app_lib_dir: PathBuf,
     manifest: HashMap<DynamicLibKind, LibManifestEntry>,
     loaded: HashSet<DynamicLibKind>,
+    loaded_handles: HashMap<DynamicLibKind, Library>,
+}
+
+impl std::fmt::Debug for DynamicLibLoader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicLibLoader")
+            .field("app_lib_dir", &self.app_lib_dir)
+            .field("loaded", &self.loaded)
+            .field("dlopen_handles", &self.loaded_handles.len())
+            .finish()
+    }
 }
 
 impl DynamicLibLoader {
@@ -44,6 +58,7 @@ impl DynamicLibLoader {
             app_lib_dir: canonical,
             manifest,
             loaded: HashSet::new(),
+            loaded_handles: HashMap::new(),
         })
     }
 
@@ -66,15 +81,67 @@ impl DynamicLibLoader {
         Ok(())
     }
 
-    /// Lazily verifies and loads a dynamic library on demand (e.g. `Av` on first call).
+    /// Verifies integrity (canonical path inside `app_lib_dir` + exact BLAKE3 manifest digest)
+    /// and marks `kind` ready.
     pub fn verify_and_load(&mut self, kind: DynamicLibKind) -> Result<PathBuf, CoreError> {
+        let canonical = self.verify_path_and_digest(kind)?;
+        self.loaded.insert(kind);
+        Ok(canonical)
+    }
+
+    /// Verifies path canonicalization + BLAKE3 digest, performs a real OS `dlopen` /
+    /// `LoadLibrary` via `libloading`, and checks the library's `echo_<module>_abi_version`
+    /// symbol equals [`ECHO_ABI_VERSION`] before caching the handle (`WP-13D`).
+    #[allow(unsafe_code)]
+    pub fn verify_and_dlopen(&mut self, kind: DynamicLibKind) -> Result<&Library, CoreError> {
+        if !self.loaded_handles.contains_key(&kind) {
+            let canonical = self.verify_path_and_digest(kind)?;
+            let abi_sym = abi_version_symbol_name(kind);
+            // SAFETY: `canonical` is strictly inside `app_lib_dir` and matched the manifest's
+            // exact BLAKE3 digest immediately prior to loading.
+            let lib = unsafe { Library::new(&canonical) }.map_err(|e| {
+                CoreError::IntegrityFailed(format!("dlopen {} failed: {e}", canonical.display()))
+            })?;
+            let mut info = EchoLibInfo {
+                abi_version: 0,
+                capabilities: 0,
+            };
+            // SAFETY: Every ECHO cdylib exports `echo_<module>_abi_version(*mut EchoLibInfo) -> EchoStatus`.
+            let status = unsafe {
+                let sym = lib.get::<AbiVersionFn>(abi_sym).map_err(|e| {
+                    CoreError::IntegrityFailed(format!(
+                        "missing ABI symbol in {}: {e}",
+                        canonical.display()
+                    ))
+                })?;
+                sym(&mut info)
+            };
+            if status != EchoStatus::Ok || info.abi_version != ECHO_ABI_VERSION {
+                return Err(CoreError::IntegrityFailed(format!(
+                    "ABI mismatch in {}: status={status:?}, version={} (expected {ECHO_ABI_VERSION})",
+                    canonical.display(),
+                    info.abi_version
+                )));
+            }
+            self.loaded.insert(kind);
+            self.loaded_handles.insert(kind, lib);
+        }
+        self.loaded_handles
+            .get(&kind)
+            .ok_or_else(|| CoreError::NotFound(format!("library handle missing for {kind:?}")))
+    }
+
+    fn verify_path_and_digest(&self, kind: DynamicLibKind) -> Result<PathBuf, CoreError> {
         let entry = self
             .manifest
             .get(&kind)
             .ok_or_else(|| CoreError::NotFound(format!("manifest missing entry for {kind:?}")))?;
 
         // Anti-hijacking: reject any path separators or parent directory components.
-        if entry.filename.contains('/') || entry.filename.contains('\\') || entry.filename.contains("..") {
+        if entry.filename.contains('/')
+            || entry.filename.contains('\\')
+            || entry.filename.contains("..")
+        {
             return Err(CoreError::IntegrityFailed(format!(
                 "unsafe library filename rejected: {}",
                 entry.filename
@@ -98,8 +165,6 @@ impl DynamicLibLoader {
                 entry.filename, entry.blake3_hex, actual_hex
             )));
         }
-
-        self.loaded.insert(kind);
         Ok(canonical)
     }
 
@@ -107,5 +172,21 @@ impl DynamicLibLoader {
     #[inline]
     pub fn is_loaded(&self, kind: DynamicLibKind) -> bool {
         self.loaded.contains(&kind)
+    }
+
+    /// Returns `true` if `kind` currently holds a live `dlopen` handle in memory.
+    #[inline]
+    pub fn is_dlopened(&self, kind: DynamicLibKind) -> bool {
+        self.loaded_handles.contains_key(&kind)
+    }
+}
+
+const fn abi_version_symbol_name(kind: DynamicLibKind) -> &'static [u8] {
+    match kind {
+        DynamicLibKind::Crypto => b"echo_crypto_abi_version\0",
+        DynamicLibKind::Storage => b"echo_storage_abi_version\0",
+        DynamicLibKind::Net => b"echo_net_abi_version\0",
+        DynamicLibKind::Av => b"echo_av_abi_version\0",
+        DynamicLibKind::WasmRuntime => b"echo_wasm_abi_version\0",
     }
 }

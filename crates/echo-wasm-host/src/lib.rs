@@ -229,7 +229,7 @@ impl WasmModSandbox {
                             "usage: /roll OptionA | OptionB | OptionC or /roll 2d6".into(),
                         ));
                     }
-                    let idx = csprng_u32()? as usize % candidates.len();
+                    let idx = csprng_uniform_u32(candidates.len() as u32)? as usize;
                     serde_json::json!({
                         "card_type": "org.echo.card.dice.v1",
                         "mode": "draw",
@@ -243,7 +243,7 @@ impl WasmModSandbox {
                     let mut rolls = Vec::with_capacity(count as usize);
                     let mut total: u64 = 0;
                     for _ in 0..count {
-                        let v = (csprng_u32()? % sides) + 1;
+                        let v = csprng_uniform_u32(sides)? + 1;
                         total = total.saturating_add(u64::from(v));
                         rolls.push(v);
                     }
@@ -266,6 +266,23 @@ impl WasmModSandbox {
         };
 
         validate_declarative_card_json(&output)?;
+        // Enforce declared `custom_card_types` permission gate when card_type is emitted.
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&output) {
+            if let Some(card_type) = val.get("card_type").and_then(|v| v.as_str()) {
+                if !self
+                    .manifest
+                    .permissions
+                    .custom_card_types
+                    .iter()
+                    .any(|allowed| allowed == card_type)
+                {
+                    return Err(WasmHostError::PermissionDenied(format!(
+                        "mod '{}' is not authorized to emit card_type '{card_type}'",
+                        self.manifest.id
+                    )));
+                }
+            }
+        }
         Ok(output)
     }
 }
@@ -275,6 +292,20 @@ fn csprng_u32() -> Result<u32, WasmHostError> {
     getrandom::getrandom(&mut buf)
         .map_err(|e| WasmHostError::InvalidArg(format!("csprng failed: {e}")))?;
     Ok(u32::from_le_bytes(buf))
+}
+
+/// Unbiased uniform integer in `0..bound` using rejection sampling (eliminates modulo bias).
+fn csprng_uniform_u32(bound: u32) -> Result<u32, WasmHostError> {
+    if bound <= 1 {
+        return Ok(0);
+    }
+    let threshold = u32::MAX - (u32::MAX % bound);
+    loop {
+        let sample = csprng_u32()?;
+        if sample < threshold {
+            return Ok(sample % bound);
+        }
+    }
 }
 
 fn parse_dice_spec(spec: &str) -> Result<(u32, u32), WasmHostError> {
@@ -420,18 +451,110 @@ fn eval_safe_arithmetic(expr: &str) -> Result<f64, WasmHostError> {
     Ok(val)
 }
 
-/// Rejects any dangerous HTML/script patterns in declarative mod output before it reaches UI.
+const MAX_CARD_JSON_BYTES: usize = 64 * 1024;
+const MAX_CARD_AST_DEPTH: usize = 12;
+const MAX_CARD_AST_NODES: usize = 256;
+const MAX_SANDBOX_SLOTS: usize = 128;
+
+/// Structurally validates declarative mod card JSON (enforces byte cap, AST depth/node bounds,
+/// widget type whitelist, zero external URLs in actions/images, and XSS token blocking).
 pub fn validate_declarative_card_json(raw_json: &str) -> Result<(), WasmHostError> {
+    if raw_json.len() > MAX_CARD_JSON_BYTES {
+        return Err(WasmHostError::QuotaExceeded(format!(
+            "declarative card JSON {} bytes exceeds {} byte limit",
+            raw_json.len(),
+            MAX_CARD_JSON_BYTES
+        )));
+    }
     let lower = raw_json.to_ascii_lowercase();
-    for forbidden in ["<script", "javascript:", "onerror=", "onload=", "<iframe"] {
+    for forbidden in ["<script", "javascript:", "onerror=", "onload=", "<iframe", "vbscript:"] {
         if lower.contains(forbidden) {
             return Err(WasmHostError::PermissionDenied(format!(
                 "forbidden XSS token '{forbidden}' rejected in mod card output"
             )));
         }
     }
-    let _: serde_json::Value = serde_json::from_str(raw_json)
+    let val: serde_json::Value = serde_json::from_str(raw_json)
         .map_err(|e| WasmHostError::InvalidArg(format!("mod output is not valid JSON: {e}")))?;
+    let Some(obj) = val.as_object() else {
+        return Err(WasmHostError::InvalidArg(
+            "declarative card root must be a JSON object".into(),
+        ));
+    };
+    // If this JSON is a widget tree (has `"type"`), enforce strict Widget AST whitelist.
+    if obj.contains_key("type") {
+        let mut nodes = 0usize;
+        validate_widget_ast(&val, 1, &mut nodes)?;
+    }
+    Ok(())
+}
+
+fn validate_widget_ast(
+    node: &serde_json::Value,
+    depth: usize,
+    total_nodes: &mut usize,
+) -> Result<(), WasmHostError> {
+    if depth > MAX_CARD_AST_DEPTH {
+        return Err(WasmHostError::QuotaExceeded(
+            "widget tree nesting depth exceeds 12".into(),
+        ));
+    }
+    *total_nodes = total_nodes.saturating_add(1);
+    if *total_nodes > MAX_CARD_AST_NODES {
+        return Err(WasmHostError::QuotaExceeded(
+            "widget tree node count exceeds 256".into(),
+        ));
+    }
+    let Some(obj) = node.as_object() else {
+        return Err(WasmHostError::InvalidArg("widget node must be an object".into()));
+    };
+    let kind = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| WasmHostError::InvalidArg("widget node missing string 'type'".into()))?;
+    match kind {
+        "column" | "row" => {
+            if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
+                for child in children {
+                    validate_widget_ast(child, depth + 1, total_nodes)?;
+                }
+            }
+        }
+        "text" | "divider" | "progress" => {}
+        "button" => {
+            for field in ["action_id", "action", "url", "href"] {
+                if let Some(act) = obj.get(field).and_then(|v| v.as_str()) {
+                    let low = act.to_ascii_lowercase();
+                    if low.contains("http://")
+                        || low.contains("https://")
+                        || low.contains("://")
+                        || low.contains("data:")
+                    {
+                        return Err(WasmHostError::PermissionDenied(format!(
+                            "button '{field}' must not contain external URLs"
+                        )));
+                    }
+                }
+            }
+        }
+        "image" => {
+            for field in ["chunk_ref", "src", "url", "href"] {
+                if let Some(chunk_ref) = obj.get(field).and_then(|v| v.as_str()) {
+                    let low = chunk_ref.to_ascii_lowercase();
+                    if low.contains("://") || low.contains("..") || low.contains("data:") {
+                        return Err(WasmHostError::PermissionDenied(
+                            "image widget must reference local chunk_ref only".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(WasmHostError::PermissionDenied(format!(
+                "widget type '{other}' is not in ECHO declarative whitelist"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -494,13 +617,24 @@ pub unsafe extern "C" fn echo_wasm_create_sandbox(
         let Ok(mut guard) = sandboxes().lock() else {
             return EchoStatus::ErrInternalPanic;
         };
-        let idx = guard.len() as u32;
-        guard.push(SandboxSlot {
-            generation: 1,
-            sandbox: Some(sandbox),
-        });
+        let handle = if let Some((idx, slot)) =
+            guard.iter_mut().enumerate().find(|(_, s)| s.sandbox.is_none())
+        {
+            slot.sandbox = Some(sandbox);
+            EchoHandle::new(slot.generation, idx as u32)
+        } else {
+            if guard.len() >= MAX_SANDBOX_SLOTS {
+                return EchoStatus::ErrQuotaExceeded;
+            }
+            let idx = guard.len() as u32;
+            guard.push(SandboxSlot {
+                generation: 1,
+                sandbox: Some(sandbox),
+            });
+            EchoHandle::new(1, idx)
+        };
         // SAFETY: Caller guarantees writable pointer.
-        unsafe { out_handle.write(EchoHandle::new(1, idx)) };
+        unsafe { out_handle.write(handle) };
         EchoStatus::Ok
     })
 }
@@ -716,5 +850,31 @@ mod tests {
 
         let draw = sb.invoke_slash_command("/roll", "Alice | Bob | Carol", 1_000);
         assert!(draw.as_ref().is_ok_and(|j| j.contains("\"mode\":\"draw\"")));
+    }
+
+    #[test]
+    fn wp13_wasm_ast_validator_and_custom_card_permission_gate() {
+        // Unauthorized custom card type is rejected.
+        let mut m = poll_manifest();
+        m.permissions.custom_card_types = vec!["org.echo.card.other.v1".into()];
+        let Ok(sb) = WasmModSandbox::create(m) else {
+            return;
+        };
+        assert!(matches!(
+            sb.invoke_slash_command("/poll", "Q? | A | B", 1_000),
+            Err(WasmHostError::PermissionDenied(_))
+        ));
+
+        // Unknown widget type and URLs in widget AST rejected.
+        assert!(validate_declarative_card_json(r#"{"type":"webview","url":"https://evil"}"#).is_err());
+        assert!(validate_declarative_card_json(
+            r#"{"type":"column","children":[{"type":"button","label":"Click","action":"https://evil"}]}"#
+        )
+        .is_err());
+        // Valid safe widget AST accepted.
+        assert!(validate_declarative_card_json(
+            r#"{"type":"column","children":[{"type":"text","value":"Safe"},{"type":"button","label":"Vote","action":"vote:0"}]}"#
+        )
+        .is_ok());
     }
 }

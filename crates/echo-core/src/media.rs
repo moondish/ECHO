@@ -55,6 +55,9 @@ pub fn serve_media_uri(
     let start: usize = start_s
         .parse()
         .map_err(|_| CoreError::InvalidArg(format!("invalid range start: {start_s}")))?;
+    if total_len == 0 {
+        return Err(CoreError::InvalidArg("cannot serve byte range on empty chunk".into()));
+    }
     let end_inclusive: usize = if end_s.is_empty() {
         total_len.saturating_sub(1)
     } else {
@@ -71,7 +74,8 @@ pub fn serve_media_uri(
     }
 
     let end_exclusive = end_inclusive + 1;
-    let slice = store.get_chunk_range(chunk_id, start, end_exclusive)?;
+    // Slice the already-decrypted chunk directly (eliminates double decryption per Range request).
+    let slice = full[start..end_exclusive].to_vec();
     Ok(MediaRangeResponse {
         status_code: 206,
         body: slice,

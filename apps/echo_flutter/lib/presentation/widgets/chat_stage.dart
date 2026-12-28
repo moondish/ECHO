@@ -106,7 +106,7 @@ class ChatStage extends StatelessWidget {
   final void Function(MessageView msg) onTogglePinMessage;
   final void Function(MessageView msg) onRecallMessage;
   final void Function(MessageView msg) onSaveAttachment;
-  final void Function(String modId, String actionId) onWasmCardAction;
+  final void Function(String msgId, String modId, String actionId) onWasmCardAction;
   final VoidCallback onJumpToBottom;
   final void Function(String msgId) onJumpToMessage;
 
@@ -679,8 +679,11 @@ class ChatStage extends StatelessWidget {
                         rawJson: msg.wasmCardJson!,
                         api: api,
                         accountId: accountId,
-                        onAction: (actionId) =>
-                            onWasmCardAction(msg.wasmModId ?? 'org.echo.mod.poll', actionId),
+                        onAction: (actionId) => onWasmCardAction(
+                          msg.msgId,
+                          msg.wasmModId ?? 'org.echo.mod.poll',
+                          actionId,
+                        ),
                       )
                     else
                       MarkdownMessageBody(
@@ -688,7 +691,7 @@ class ChatStage extends StatelessWidget {
                         isOutgoing: isOut,
                         tokens: tokens,
                         copyCodeLabel: strings.t('home.codeCopy'),
-                        onCopied: () => onCopyMessage(msg.body),
+                        onCodeCopied: onCopyMessage,
                       ),
                     const SizedBox(height: 4),
                     Row(

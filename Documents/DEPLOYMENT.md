@@ -47,7 +47,9 @@ reader_pool = 4
 - **在线备份**：`echo-server store backup --to /backup/echo-$(date +%F).db`（内部使用 `VACUUM INTO`，不阻塞服务）；或使用 Litestream 将 WAL 流式备份到对象存储。
 - SQLite 档**不支持多实例**共享同一数据库文件。
 
-### 1.3 方案 B：MariaDB + Redis 高负载档
+### 1.3 方案 B：MySQL 8 / MariaDB 11 + Redis 高负载档
+
+> **驱动内置说明**：GitHub Actions Release 构建产物、`Dockerfile` 镜像以及 `./scripts/build_server.sh` 默认均已启用 `--features store-sqlite,store-mariadb-redis`，**原生内置纯 Rust MySQL/MariaDB 驱动（`mysql`）与 Redis 驱动（`redis`）**，无需在宿主机额外安装 `libmysqlclient` / `libmariadb` C 驱动库。支持 `mysql://` 与 `mariadb://` 连接串，首次启动自动执行 `0001_init.sql` 建表并校验零敏感列红线。
 
 ```mermaid
 flowchart LR
@@ -147,7 +149,37 @@ docker run -d --name echo-rendezvous --restart unless-stopped \
   echo-server:v2.1 --public-rendezvous --bind 0.0.0.0:7444
 ```
 
-### 1.6 防火墙与端口
+### 1.6 `echo-server` CLI 参数与构建脚本参考
+
+#### 服务端一键构建脚本（`scripts/build_server.sh`）
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `--sqlite`（默认） | 启用 `store-sqlite`（单文件 WAL 轻量档） |
+| `--mariadb-redis` | 启用 `store-mariadb-redis`（高负载多实例档） |
+| `--all-stores` | 同时编译 SQLite 与 MariaDB + Redis 后端 |
+| `--skip-tests` | 跳过 `clippy` 与 `cargo test` 加快增量构建 |
+| `--offline` | 透传 `--offline` 给 `cargo`（离线环境构建） |
+
+#### `echo-server` 运行参数
+
+| 参数 / 子命令 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--bind <ip:port>` | `127.0.0.1:7443` | 监听地址与端口 |
+| `--config <path>` | 无（默认内存 SQLite） | 加载 `echo-server.toml`（支持 `${ENV_VAR}` 展开） |
+| `--db <path>` | 无 | 快速指定 SQLite 文件路径（自动设置 `0600` 权限） |
+| `--public-rendezvous` | `false` | 仅启动无状态公益打洞引导模式（零落盘） |
+| `--registration-pow <mode>` | `auto` | 注册 PoW 模式：`off` / `auto` / `always` |
+| `--login-pow <mode>` | `auto` | 登录 PoW 模式：`off` / `auto` / `always` |
+| `--pow-bits <0..=32>` | `18` | 全局默认 BLAKE3 PoW 前导零难度位数 |
+| `--registration-pow-bits <0..=32>` | 同 `--pow-bits` | 单独覆盖注册 PoW 难度 |
+| `--login-pow-bits <0..=32>` | 同 `--pow-bits` | 单独覆盖登录 PoW 难度 |
+| `store migrate ...` | 子命令 | 在线数据迁移（支持 `--dry-run` / `--copy` / `--finalize`） |
+| `store backup --to <path>` | 子命令 | 基于 `VACUUM INTO` 的零阻塞 SQLite 在线备份 |
+
+> **QUIC TLS 1.3 传输说明（v2.2）**：`echo-server` 已内置 `quinn` + `rustls`（仅允许 TLS 1.3，ALPN `echo-v2`）监听入口 `bind_node_quic_server_with_state`；生产部署建议配合合法域名证书（如 ACME / Let's Encrypt），确保 `7443/UDP` 与 `7443/TCP` 均放行。
+
+### 1.7 防火墙与端口
 
 | 端口 / 协议 | 用途 | 备注 |
 | :--- | :--- | :--- |
@@ -199,8 +231,9 @@ cp ../../target/release/libecho_{bridge,crypto,storage,net,av,wasm_runtime}.so \
 cargo build --release -p echo-bridge -p echo-crypto -p echo-storage -p echo-net -p echo-av -p echo-wasm-host --lib
 cd apps/echo_flutter
 flutter build windows --release
-# scripts/bundle_windows.ps1 将 echo_*.dll 与 libs.manifest 复制到
-# build/windows/x64/runner/Release/ (与 echo.exe 同目录, 配合 LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
+# apps/echo_flutter/windows/echo_native_libs.cmake 会在 CMake 构建阶段自动将
+# echo_*.dll 复制到 build/windows/x64/runner/Release/ (与 echo_flutter.exe 同目录,
+# 配合 LOAD_LIBRARY_SEARCH_APPLICATION_DIR 防 DLL 劫持)
 ```
 
 ### 2.5 Android

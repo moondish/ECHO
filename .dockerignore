@@ -1,0 +1,16 @@
+# Docker build context exclusions for echo-server
+.git/
+.github/
+.lib/
+apps/
+Documents/
+scripts/
+target/
+deploy/
+*.db
+*.db-wal
+*.db-shm
+*.tar.gz
+*.zip
+*.apk
+*.echobak

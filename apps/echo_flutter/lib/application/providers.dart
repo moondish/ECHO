@@ -224,9 +224,13 @@ final uiPrefsProvider = StateNotifierProvider<UiPrefsNotifier, UiPreferences>((r
   return UiPrefsNotifier(initial, store);
 });
 
+/// Optional platform-specific data root (e.g. Android `context.filesDir/echo`).
+final platformDataRootProvider = Provider<String?>((ref) => null);
+
 /// Production-only Rust FFI bridge (`libecho_bridge`). Zero mock/demo backend.
 final echoApiProvider = Provider<EchoApi>((ref) {
-  final bridge = RealEchoBridgeApi();
+  final dataRoot = ref.watch(platformDataRootProvider);
+  final bridge = RealEchoBridgeApi(dataRootPath: dataRoot);
   ref.onDispose(bridge.dispose);
   return bridge;
 });

@@ -1,3 +1,5 @@
+import 'dart:io' show Directory, File, Platform;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_miuix/miuix.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,9 +13,24 @@ import 'presentation/pages/home_shell.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final prefsStore = UiPrefsStore();
+  String? platformDataRoot;
+  UiPrefsStore prefsStore;
+  LangPackStore langStore;
+  if (Platform.isAndroid) {
+    final filesDir = await EchoPlatformServices.getAppFilesDir();
+    if (filesDir != null && filesDir.isNotEmpty) {
+      platformDataRoot = '$filesDir/echo';
+      prefsStore = UiPrefsStore(customFile: File('$filesDir/echo/ui_prefs.json'));
+      langStore = LangPackStore(customDir: Directory('$filesDir/echo/langs'));
+    } else {
+      prefsStore = UiPrefsStore();
+      langStore = LangPackStore();
+    }
+  } else {
+    prefsStore = UiPrefsStore();
+    langStore = LangPackStore();
+  }
   final loadedPrefs = await prefsStore.load();
-  final langStore = LangPackStore();
   final loadedLangPacks = await langStore.loadAllPacks();
   if (loadedPrefs.flagSecureEnabled) {
     await EchoPlatformServices.setScreenSecurityFlag(true);
@@ -25,6 +42,8 @@ Future<void> main() async {
         initialUiPrefsProvider.overrideWithValue(loadedPrefs),
         langPackStoreProvider.overrideWithValue(langStore),
         initialLangPacksProvider.overrideWithValue(loadedLangPacks),
+        if (platformDataRoot != null)
+          platformDataRootProvider.overrideWithValue(platformDataRoot),
       ],
       child: const EchoApp(),
     ),

@@ -103,6 +103,7 @@ pub fn canonical_route_update_bytes(update: &RouteUpdate) -> Vec<u8> {
         buf.extend_from_slice(&entry.metric.to_be_bytes());
         buf.extend_from_slice(&(entry.router_id.len() as u32).to_be_bytes());
         buf.extend_from_slice(entry.router_id.as_bytes());
+        buf.extend_from_slice(&entry.hop_count.to_be_bytes());
     }
     buf
 }
@@ -133,6 +134,7 @@ pub fn canonical_route_reply_bytes(reply: &RouteReply) -> Vec<u8> {
         buf.extend_from_slice(&entry.metric.to_be_bytes());
         buf.extend_from_slice(&(entry.router_id.len() as u32).to_be_bytes());
         buf.extend_from_slice(entry.router_id.as_bytes());
+        buf.extend_from_slice(&entry.hop_count.to_be_bytes());
     } else {
         buf.push(0);
     }
@@ -432,6 +434,7 @@ impl MeshRouter {
             seqno: self.local_seqno,
             metric: 0,
             router_id: self.local_device_id.clone(),
+            hop_count: 0,
         });
         for route in self.table.values() {
             if route.primary.total_metric < METRIC_INFINITY {
@@ -440,6 +443,7 @@ impl MeshRouter {
                     seqno: route.primary.seqno,
                     metric: route.primary.total_metric,
                     router_id: self.local_device_id.clone(),
+                    hop_count: u32::from(route.primary.hop_count),
                 });
             }
         }
@@ -535,17 +539,12 @@ impl MeshRouter {
             let total_metric = entry.metric.saturating_add(neighbor_cost);
             let hop_count = if entry.dest_id == *sender && entry.metric == 0 {
                 1
+            } else if entry.hop_count > 0 {
+                (entry.hop_count as u8).saturating_add(1).clamp(1, MAX_HOP_LIMIT)
+            } else if entry.metric == 0 {
+                1
             } else {
-                // Approximate hop count monotonically; capped at MAX_HOP_LIMIT.
-                let prev_hops = self
-                    .learned
-                    .get(&(entry.dest_id.clone(), sender.clone()))
-                    .map_or(2, |c| c.hop_count);
-                if entry.metric == 0 {
-                    1
-                } else {
-                    prev_hops.clamp(2, MAX_HOP_LIMIT)
-                }
+                2
             };
 
             let candidate = RouteCandidate {
@@ -618,6 +617,7 @@ impl MeshRouter {
                     seqno: self.local_seqno,
                     metric: 0,
                     router_id: self.local_device_id.clone(),
+                    hop_count: 0,
                 }),
                 signature: Vec::new(),
             }));
@@ -631,6 +631,7 @@ impl MeshRouter {
                     seqno: entry.primary.seqno,
                     metric: entry.primary.total_metric,
                     router_id: self.local_device_id.clone(),
+                    hop_count: u32::from(entry.primary.hop_count),
                 }),
                 signature: Vec::new(),
             }));
@@ -1493,6 +1494,7 @@ mod tests {
                         seqno: 1,
                         metric: 27, // >= FD(B,F)=20 at seqno=1 -> unfeasible!
                         router_id: "C".into(),
+                        hop_count: 2,
                     }],
                     signature: Vec::new(),
                 };
@@ -1547,6 +1549,7 @@ mod tests {
                     seqno: 99,
                     metric: 1,
                     router_id: "B".into(),
+                    hop_count: 1,
                 }],
                 signature: vec![0xDE, 0xAD, 0xBE, 0xEF],
             };

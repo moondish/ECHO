@@ -223,6 +223,8 @@ pub struct RouteUpdateEntry {
     pub metric: u32,
     #[prost(string, tag = "4")]
     pub router_id: String,
+    #[prost(uint32, tag = "5")]
+    pub hop_count: u32,
 }
 
 /// Signed distance-vector routing table update (`StreamType::Route`).

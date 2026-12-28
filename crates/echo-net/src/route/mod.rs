@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use echo_proto::models::{RouteControlBody, RouteControlMessage, RoutedEnvelope};
+use ed25519_dalek::{Signature as EdSignature, Signer as EdSigner, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -195,8 +196,53 @@ pub fn sign_announcement_blake3(secret_key: &[u8; 32], payload: &[u8]) -> Vec<u8
     hasher.finalize().as_bytes().to_vec()
 }
 
+/// Signs a routing announcement payload with an asymmetric `Ed25519` device key (`WP-16`).
+pub fn sign_announcement_ed25519(signing_key: &SigningKey, payload: &[u8]) -> Vec<u8> {
+    let mut domain_msg = Vec::with_capacity(24 + payload.len());
+    domain_msg.extend_from_slice(b"ECHO-v2.2-ROUTE-ED25519|");
+    domain_msg.extend_from_slice(payload);
+    signing_key.sign(&domain_msg).to_bytes().to_vec()
+}
+
+/// Asymmetric production [`AnnouncementVerifier`] using strict `Ed25519` verification
+/// (`verify_strict`, immune to signature malleability and symmetric key-compromise spoofing, `WP-16`).
+#[derive(Debug, Clone, Default)]
+pub struct Ed25519RouteVerifier {
+    keys: HashMap<String, VerifyingKey>,
+}
+
+impl Ed25519RouteVerifier {
+    /// Registers a 32-byte `Ed25519` public key for `device_id`.
+    pub fn register_pubkey(
+        &mut self,
+        device_id: impl Into<String>,
+        pk_bytes: &[u8; 32],
+    ) -> Result<(), NetError> {
+        let vk = VerifyingKey::from_bytes(pk_bytes)
+            .map_err(|e| NetError::InvalidArg(format!("invalid Ed25519 route pubkey: {e}")))?;
+        self.keys.insert(device_id.into(), vk);
+        Ok(())
+    }
+}
+
+impl AnnouncementVerifier for Ed25519RouteVerifier {
+    fn verify(&self, sender_device_id: &str, payload: &[u8], signature: &[u8]) -> bool {
+        let Ok(sig_arr): Result<[u8; 64], _> = signature.try_into() else {
+            return false;
+        };
+        let Some(vk) = self.keys.get(sender_device_id) else {
+            return false;
+        };
+        let sig = EdSignature::from_bytes(&sig_arr);
+        let mut domain_msg = Vec::with_capacity(24 + payload.len());
+        domain_msg.extend_from_slice(b"ECHO-v2.2-ROUTE-ED25519|");
+        domain_msg.extend_from_slice(payload);
+        vk.verify_strict(&domain_msg, &sig).is_ok()
+    }
+}
+
 /// Built-in [`AnnouncementVerifier`] backed by keyed BLAKE3 MACs and constant-time equality
-/// (`subtle::ConstantTimeEq`).
+/// (`subtle::ConstantTimeEq`, for deterministic simulation tests).
 #[derive(Debug, Clone, Default)]
 pub struct KeyedBlake3Verifier {
     keys: HashMap<String, [u8; 32]>,
@@ -326,16 +372,30 @@ impl RouteSecurityGuard {
 }
 
 /// Enforces the Not-an-Exit-Node invariant on a routing target identifier (`PLAN_v2.1.md` §7.4.6):
-/// rejects external URL schemes (`http://`, `https://`, `socks://`, `tcp://`, `udp://`) and
-/// raw external IP:port proxy strings so ECHO relays ONLY forward to ECHO overlay device IDs.
+/// rejects external URL schemes (`http://`, `https://`, `socks://`, `tcp://`, `udp://`),
+/// raw external IP:port proxy strings, bare `host:port` targets, and path/URL-like strings so
+/// ECHO relays ONLY forward to ECHO overlay device IDs (`WP-16`).
 pub fn enforce_not_exit_node_target(target_device_id: &str) -> Result<(), NetError> {
     if target_device_id.is_empty() {
         return Err(NetError::InvalidArg("empty routing target".into()));
     }
     let lower = target_device_id.to_ascii_lowercase();
+    let is_bare_host_port = !lower.contains('@')
+        && lower
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+    let is_bare_fqdn = !lower.contains('@')
+        && lower.contains('.')
+        && lower
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()));
     if lower.contains("://")
+        || lower.contains('/')
         || lower.starts_with("http:")
         || lower.starts_with("https:")
+        || is_bare_host_port
+        || is_bare_fqdn
         || target_device_id.parse::<std::net::SocketAddr>().is_ok()
         || target_device_id.parse::<std::net::IpAddr>().is_ok()
     {

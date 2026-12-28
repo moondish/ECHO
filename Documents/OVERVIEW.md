@@ -27,11 +27,11 @@ flowchart TD
 | **[OVERVIEW.md](./OVERVIEW.md)**（本页） | 通用 | 所有人 | 全部文档入口、阅读路径、版本关系 |
 | [PLAN_v2.1.md](./PLAN_v2.1.md) | v2.1（**已冻结基线**） | 所有人 / 架构评审 | 架构导览与术语表、Flutter 客户端、四维多选加密、账号注册、服务端双档持久化、自适应组网、`WP-0 ~ WP-11` |
 | [PLAN_v2.2.md](./PLAN_v2.2.md) | v2.2（**进行中**） | 核心开发者 / 安全审计 | 缺陷清零、真实协议升级、S2S 联邦、多设备协同、真音视频与沙箱，`WP-12 ~ WP-20` 及进度追踪 |
-| [DEVELOPMENT.md](./DEVELOPMENT.md) | v2.1 | 开发者 / AI Agent | 环境搭建、目录与依赖、开发工作流、C-ABI 铁律、构建测试命令、工作包状态 |
-| [DEPLOYMENT.md](./DEPLOYMENT.md) | v2.1 | 运维 / 节点管理员 | SQLite 与 MariaDB + Redis 部署、迁移、Flutter 三平台打包 |
-| [CPHelp.md](./CPHelp.md) | v2.1 | 网络 / 协议开发 | `EchoFrameV2`、四维多选加密、认证、打洞心跳、Mesh/Tree/Hybrid 路由、离线信箱 |
-| [ThemePackageHelp.md](./ThemePackageHelp.md) | v2.1 | 主题作者 / 模组开发者 | `.echotheme.json`、WIT 沙箱、卡片 Widget 白名单 |
-| [apps/echo_flutter/README.md](../apps/echo_flutter/README.md) | 通用 | Flutter 开发者 | 客户端目录结构与构建命令 |
+| [DEVELOPMENT.md](./DEVELOPMENT.md) | 持续维护 | 开发者 / AI Agent | 环境搭建、目录与依赖、开发工作流、`libecho_bridge` C-ABI 符号与铁律、构建测试命令 |
+| [DEPLOYMENT.md](./DEPLOYMENT.md) | 持续维护 | 运维 / 节点管理员 | SQLite 与 MariaDB + Redis 部署、`echo-server` CLI 与脚本参考、QUIC TLS 1.3、迁移与三平台打包 |
+| [CPHelp.md](./CPHelp.md) | 持续维护 | 网络 / 协议开发 | `EchoFrameV2`、四维多选加密、节点 RPC 与 PoW 线协议、`ECE2`/`ECI4`/`EKP2` 信封、Merkle 域分离与洋葱路由 |
+| [ThemePackageHelp.md](./ThemePackageHelp.md) | 持续维护 | 主题作者 / 模组开发者 | `.echotheme.json`、WASM 沙箱与白名单卡片、`.echolang.json` 热加载语言包、`.echobak` 备份格式与斜杠命令 |
+| [apps/echo_flutter/README.md](../apps/echo_flutter/README.md) | 持续维护 | Flutter 开发者 | 客户端分层边界、Worker Isolate `dart:ffi` 契约、本地配置路径、Linux Wayland 说明与构建命令 |
 
 ## 3. 版本关系
 
@@ -49,7 +49,10 @@ flowchart TD
 | `WP-12B` 服务端 TLS 与全接口鉴权 | ✅ 已完成 |
 | `WP-12C` Bridge 身份绑定与存储可靠 | ✅ 已完成 |
 | `WP-12D` 客户端注入与生物识别修复 | ✅ 已完成 |
-| `WP-13` ~ `WP-20` | ⬜ 待开始 |
+| `WP-13A` ~ `WP-13D` 并发架构、跨平台、DevOps 与真懒加载 | ✅ 已完成 |
+| `WP-14` ~ `WP-16` 核心协议与服务端/网络真实现升级 | ✅ 已完成 |
+| `WP-17` 跨节点 S2S 联邦通信 | ✅ 已完成 |
+| `WP-18` ~ `WP-20` 多设备、音视频流媒体、互动卡片与桌面打磨 | ✅ 已完成 |
 
 > 权威进度以 [PLAN_v2.2.md §5](./PLAN_v2.2.md#5-工作包执行进度追踪) 为准。
 

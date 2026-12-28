@@ -493,6 +493,162 @@ impl SpqrSession {
         self.record_consumed(msg_id);
         Ok(plaintext)
     }
+
+    /// Seals this entire [`SpqrSession`] under `wrap_key` using a fresh 32-byte CSPRNG salt +
+    /// `XChaCha20-Poly1305` (`ESP2` format) so active sessions persist safely across restarts (`WP-14`).
+    pub fn seal_to_bytes(&self, wrap_key: &SecretBytes32) -> Result<Vec<u8>, CryptoError> {
+        #[derive(Serialize)]
+        struct SealedSpqr<'a> {
+            suite: ResolvedSuite,
+            root_key: [u8; 32],
+            dh_local_sk: [u8; 32],
+            dh_local_pk: [u8; 32],
+            dh_remote_pk: [u8; 32],
+            send_chain_key: Option<[u8; 32]>,
+            recv_chain_key: Option<[u8; 32]>,
+            send_index: u32,
+            recv_index: u32,
+            prev_send_len: u32,
+            pq_epoch: u32,
+            turns_since_pq: u32,
+            local_pq_pk: &'a HybridKemPublicKey,
+            local_pq_classical_sk: [u8; 32],
+            local_pq_sk: &'a [u8],
+            remote_pq_pk: &'a Option<HybridKemPublicKey>,
+            skipped_keys: Vec<(SkippedKeyId, [u8; 32])>,
+            consumed_order: Vec<SkippedKeyId>,
+        }
+
+        let (local_pq_classical_sk, local_pq_sk) = self.local_pq_kem.export_secret_parts();
+        let payload = SealedSpqr {
+            suite: self.suite,
+            root_key: *self.root_key.as_bytes(),
+            dh_local_sk: self.dh_local_sk.to_bytes(),
+            dh_local_pk: self.dh_local_pk,
+            dh_remote_pk: self.dh_remote_pk,
+            send_chain_key: self.send_chain_key.as_ref().map(|k| *k.as_bytes()),
+            recv_chain_key: self.recv_chain_key.as_ref().map(|k| *k.as_bytes()),
+            send_index: self.send_index,
+            recv_index: self.recv_index,
+            prev_send_len: self.prev_send_len,
+            pq_epoch: self.pq_epoch,
+            turns_since_pq: self.turns_since_pq,
+            local_pq_pk: &self.local_pq_kem.public,
+            local_pq_classical_sk,
+            local_pq_sk,
+            remote_pq_pk: &self.remote_pq_pk,
+            skipped_keys: self
+                .skipped_keys
+                .iter()
+                .map(|(&k, v)| (k, *v.as_bytes()))
+                .collect(),
+            consumed_order: self.consumed_order.iter().copied().collect(),
+        };
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&payload)
+                .map_err(|e| CryptoError::InvalidArg(format!("serialize SPQR session failed: {e}")))?,
+        );
+        let mut salt = [0u8; 32];
+        csprng_fill(&mut salt)?;
+        let derived_key = crate::aead::kdf_derive_32(
+            crate::policy::KdfMode::HkdfBlake3,
+            "ECHO-v2.2-SPQR-SEAL",
+            wrap_key.as_bytes(),
+            &salt,
+        )?;
+        let ct = aead_seal(
+            crate::policy::AeadMode::XChaCha20Poly1305,
+            crate::policy::KdfMode::HkdfBlake3,
+            &derived_key,
+            &salt,
+            &raw,
+        )?;
+        let mut out = Vec::with_capacity(4 + 32 + ct.len());
+        out.extend_from_slice(b"ESP2");
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Restores a sealed [`SpqrSession`] created by [`Self::seal_to_bytes`].
+    pub fn open_from_bytes(wrap_key: &SecretBytes32, blob: &[u8]) -> Result<Self, CryptoError> {
+        #[derive(Deserialize)]
+        struct SealedSpqrOwned {
+            suite: ResolvedSuite,
+            root_key: [u8; 32],
+            dh_local_sk: [u8; 32],
+            dh_local_pk: [u8; 32],
+            dh_remote_pk: [u8; 32],
+            send_chain_key: Option<[u8; 32]>,
+            recv_chain_key: Option<[u8; 32]>,
+            send_index: u32,
+            recv_index: u32,
+            prev_send_len: u32,
+            pq_epoch: u32,
+            turns_since_pq: u32,
+            local_pq_pk: HybridKemPublicKey,
+            local_pq_classical_sk: [u8; 32],
+            local_pq_sk: Vec<u8>,
+            remote_pq_pk: Option<HybridKemPublicKey>,
+            skipped_keys: Vec<(SkippedKeyId, [u8; 32])>,
+            consumed_order: Vec<SkippedKeyId>,
+        }
+
+        if blob.len() < 36 || &blob[..4] != b"ESP2" {
+            return Err(CryptoError::VerifyFailed("invalid ESP2 sealed SPQR header".into()));
+        }
+        let salt = &blob[4..36];
+        let ct = &blob[36..];
+        let derived_key = crate::aead::kdf_derive_32(
+            crate::policy::KdfMode::HkdfBlake3,
+            "ECHO-v2.2-SPQR-SEAL",
+            wrap_key.as_bytes(),
+            salt,
+        )?;
+        let pt = Zeroizing::new(aead_open(
+            crate::policy::AeadMode::XChaCha20Poly1305,
+            crate::policy::KdfMode::HkdfBlake3,
+            &derived_key,
+            salt,
+            ct,
+        )?);
+        let s: SealedSpqrOwned = serde_json::from_slice(&pt)
+            .map_err(|e| CryptoError::VerifyFailed(format!("decode SPQR session failed: {e}")))?;
+        let mut skipped_keys = HashMap::with_capacity(s.skipped_keys.len());
+        for (k, v) in s.skipped_keys {
+            skipped_keys.insert(k, SecretBytes32(v));
+        }
+        let mut consumed_ids = HashSet::with_capacity(s.consumed_order.len());
+        let mut consumed_order = VecDeque::with_capacity(s.consumed_order.len());
+        for id in s.consumed_order {
+            if consumed_ids.insert(id) {
+                consumed_order.push_back(id);
+            }
+        }
+        Ok(Self {
+            suite: s.suite,
+            root_key: SecretBytes32(s.root_key),
+            dh_local_sk: X25519Secret::from(s.dh_local_sk),
+            dh_local_pk: s.dh_local_pk,
+            dh_remote_pk: s.dh_remote_pk,
+            send_chain_key: s.send_chain_key.map(SecretBytes32),
+            recv_chain_key: s.recv_chain_key.map(SecretBytes32),
+            send_index: s.send_index,
+            recv_index: s.recv_index,
+            prev_send_len: s.prev_send_len,
+            pq_epoch: s.pq_epoch,
+            turns_since_pq: s.turns_since_pq,
+            local_pq_kem: HybridKemKeypair::from_secret_parts(
+                s.local_pq_pk,
+                s.local_pq_classical_sk,
+                s.local_pq_sk,
+            ),
+            remote_pq_pk: s.remote_pq_pk,
+            skipped_keys,
+            consumed_ids,
+            consumed_order,
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

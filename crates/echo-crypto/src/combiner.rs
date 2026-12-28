@@ -40,6 +40,24 @@ pub struct HybridKemKeypair {
     pq_sk: LockedSecretBuf,
 }
 
+impl HybridKemKeypair {
+    pub(crate) fn export_secret_parts(&self) -> ([u8; 32], &[u8]) {
+        (self.classical_sk.to_bytes(), self.pq_sk.as_slice())
+    }
+
+    pub(crate) fn from_secret_parts(
+        public: HybridKemPublicKey,
+        classical_sk: [u8; 32],
+        pq_sk: Vec<u8>,
+    ) -> Self {
+        Self {
+            public,
+            classical_sk: X25519Secret::from(classical_sk),
+            pq_sk: LockedSecretBuf::new(pq_sk),
+        }
+    }
+}
+
 impl fmt::Debug for HybridKemKeypair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HybridKemKeypair")

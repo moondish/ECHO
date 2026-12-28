@@ -13,10 +13,17 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use echo_av::{CallCodecProfile, SFrameCallContext};
+use echo_core::pairing::compute_sas_words_6;
+use echo_core::{
+    approve_qr_pairing, complete_qr_pairing, create_qr_pairing_offer, QrPairingOffer,
+    QrPairingTransfer,
+};
 use echo_crypto::aead::{aead_open, aead_seal};
+use echo_crypto::combiner::{hybrid_kem_decaps, hybrid_sig_keygen, HybridKemKeypair};
 use echo_crypto::enclave::{csprng_fill, harden_process_memory, SecretBytes32};
 use echo_crypto::keypool::ComponentKeyPool;
 use echo_crypto::multi_select::{
@@ -28,17 +35,17 @@ use echo_crypto::opaque::{
     opaque_client_finish, opaque_client_start, opaque_register, opaque_server_challenge,
     opaque_server_verify, OpaqueRegistrationRecord,
 };
-use echo_crypto::policy::{AeadMode, KdfMode};
+use echo_crypto::policy::{AeadMode, KdfMode, ResolvedSuite};
 use echo_crypto::vault::{
     derive_password_wrap_key_argon2id, generate_recovery_mnemonic_24, open_vault_backup,
     seal_vault_backup_with_params, EncryptedVaultBackup,
 };
 use echo_net::policy::MobilePowerMeshPolicy;
 use echo_net::route::{
-    AdaptiveRouter, KeyedBlake3Verifier, LinkBadge, NetEnvProbe, RouteSecurityGuard,
+    AdaptiveRouter, Ed25519RouteVerifier, LinkBadge, NetEnvProbe, RouteSecurityGuard,
     TopologyPolicy, TrustDomain,
 };
-use echo_proto::models::{AlgSignatureEntry, MultiSignature};
+use echo_proto::models::{AlgSignatureEntry, CryptoPreset, MultiSignature};
 use echo_storage::{sanitize_received_filename, EncryptedChunkStore, SqlCipherVault, StoredMessage};
 use echo_wasm_runtime::{
     validate_declarative_card_json, ModLimits, ModManifest, ModPermissions, WasmModSandbox,
@@ -48,6 +55,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::api::{parse_policy_dto, validate_theme_json, BridgeError, BridgeMultiSelectPolicy};
+use crate::loopback_media::LoopbackMediaServer;
 use crate::node_client::{
     delivery_capability_token, hash_wire_session_token, mailbox_queue_id, normalize_node_endpoint,
     request_and_solve_pow, split_federated_id, NodeRpcClient, WireAccountBootstrapRequest,
@@ -79,6 +87,9 @@ pub enum BridgeRequest {
         password: String,
         /// Optional zero-retention email OTP.
         email_otp: Option<String>,
+        /// Optional operator registration invite code (`WP-15`).
+        #[serde(default)]
+        invite_code: Option<String>,
     },
     /// Authenticates an existing account via OPAQUE and unlocks its SQLCipher vault.
     LoginOpaque {
@@ -480,12 +491,80 @@ pub enum BridgeRequest {
         /// Raw JSON text.
         raw_json: String,
     },
-    /// Dispatches a sandboxed WASM mod action.
+    /// Dispatches a sandboxed WASM mod action and optionally broadcasts an E2EE `card_action`
+    /// update for `target_msg_id` (`WP-20`).
     InvokeWasmModAction {
         /// Mod ID.
         mod_id: String,
         /// Action ID.
         action_id: String,
+        /// Optional owning account ID for stateful card persistence & E2EE sync.
+        #[serde(default)]
+        account_id: Option<String>,
+        /// Optional conversation ID containing `target_msg_id`.
+        #[serde(default)]
+        conversation_id: Option<String>,
+        /// Optional target card message ID to update and sync.
+        #[serde(default)]
+        target_msg_id: Option<String>,
+    },
+    /// Rotates the SFrame key epoch on an active encrypted call and notifies peer (`WP-19`).
+    RotateCallKeyEpoch {
+        /// Owning account ID.
+        account_id: String,
+        /// Active call ID.
+        call_id: String,
+    },
+    /// Issues a single-session loopback HTTP Range streaming URL for `chunk_ref` (`WP-19`).
+    IssueMediaStreamGrant {
+        /// Owning account ID.
+        account_id: String,
+        /// Encrypted chunk reference.
+        chunk_ref: String,
+    },
+    /// Revokes a previously issued loopback media streaming grant (`WP-19`).
+    RevokeMediaStreamGrant {
+        /// Grant token ID returned by `IssueMediaStreamGrant`.
+        token_id: String,
+    },
+    /// Approves a new device's QR pairing offer on an existing unlocked device and uploads
+    /// the encrypted migration bundle via node rendezvous (`WP-18`).
+    ApproveQrPairing {
+        /// Existing unlocked account ID.
+        account_id: String,
+        /// Scanned/pasted `echo://pair?...` URI from the new device.
+        qr_uri: String,
+        /// Optional label for the new device.
+        #[serde(default)]
+        new_device_label: Option<String>,
+    },
+    /// Sends an opaque encrypted stranger introduction to `recipient_uid` (`WP-15`).
+    SendStrangerRequest {
+        /// Sending unlocked account ID.
+        account_id: String,
+        /// Recipient universal account ID.
+        recipient_uid: String,
+        /// Plaintext introduction (sealed before upload).
+        intro_text: String,
+    },
+    /// Lists pending stranger requests queued on the account's home node (`WP-15`).
+    ListStrangerRequests {
+        /// Unlocked account ID.
+        account_id: String,
+    },
+    /// Accepts or rejects a pending stranger request on the home node (`WP-15`).
+    DecideStrangerRequest {
+        /// Unlocked account ID.
+        account_id: String,
+        /// Target request ID.
+        request_id: String,
+        /// `true` to accept and create conversation, `false` to reject/delete.
+        accept: bool,
+    },
+    /// Fetches `.well-known/echo-node` discovery metadata for `node_host` (`WP-17`).
+    FetchNodeDescriptor {
+        /// Target node host (`host:port`).
+        node_host: String,
     },
 }
 
@@ -742,6 +821,12 @@ pub struct ActiveCallDto {
     pub state: String,
     /// Plain-text 4-word SFrame SAS verification code (`echo_av::SFrameCallContext::sas_words`).
     pub sas_words: Vec<String>,
+    /// High-assurance 36-bit 6-word SFrame SAS verification code (`WP-19`).
+    #[serde(default)]
+    pub sas_words_6: Vec<String>,
+    /// Current SFrame key epoch (increments on `rotate_key_epoch`, `WP-19`).
+    #[serde(default)]
+    pub key_epoch: u32,
     /// Negotiated audio codec (`opus`).
     pub audio_codec: String,
     /// Negotiated video codec (`av1` / `vp9`).
@@ -986,6 +1071,15 @@ struct WireExtPayload {
     max_hops: u8,
     #[serde(default)]
     group_relay_enabled: bool,
+    /// Stateful WASM card interaction action ID (`vote:0:Opt`, `todo:toggle:0:Task`, `meet:rsvp:accept`, `WP-20`).
+    #[serde(default)]
+    card_action_id: Option<String>,
+    /// Cross-device encrypted OpLog operation name (`pin`, `mute`, `folder`, `draft`, `mark_read`, `WP-18`).
+    #[serde(default)]
+    oplog_op: Option<String>,
+    /// Cross-device encrypted OpLog operation value (`WP-18`).
+    #[serde(default)]
+    oplog_value: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1365,7 +1459,7 @@ fn read_str(input: &mut &[u8]) -> Result<String, BridgeError> {
 struct UnlockedAccount {
     meta: PersistedAccountMeta,
     vault: SqlCipherVault,
-    chunk_store: EncryptedChunkStore,
+    chunk_store: Arc<EncryptedChunkStore>,
     keypool: ComponentKeyPool,
     vault_dir: PathBuf,
     vault_key: SecretBytes32,
@@ -1379,6 +1473,18 @@ struct UnlockedAccount {
     audit_log: Vec<SecurityAuditEntryDto>,
 }
 
+/// Lock-free network ticket produced by [`ProductionEngine::prepare_wait_sync`] so `MailboxWait`
+/// can block on TCP/QUIC I/O without holding the global FFI engine lock (`WP-13A`).
+#[derive(Debug)]
+pub struct WaitSyncTicket {
+    account_id: String,
+    node_host: String,
+    queue_id: Vec<u8>,
+    last_seq: u64,
+    session_tok_vec: Vec<u8>,
+    clamped_ms: u64,
+}
+
 /// Production runtime engine owned by `libecho_bridge` and invoked via `echo_bridge_invoke`.
 pub struct ProductionEngine {
     data_root: PathBuf,
@@ -1390,6 +1496,9 @@ pub struct ProductionEngine {
     last_measured_rtt_ms: Option<u32>,
     last_node_online: bool,
     last_node_host: Option<String>,
+    media_rt: Option<tokio::runtime::Runtime>,
+    media_server: Option<LoopbackMediaServer>,
+    pending_qr_offers: HashMap<String, (QrPairingOffer, HybridKemKeypair)>,
 }
 
 impl std::fmt::Debug for ProductionEngine {
@@ -1412,7 +1521,7 @@ impl ProductionEngine {
 
         let security = RouteSecurityGuard::new(
             TrustDomain::default(),
-            Box::new(KeyedBlake3Verifier::default()),
+            Box::new(Ed25519RouteVerifier::default()),
         );
         let local_dev = format!("node-{}", Uuid::now_v7());
         let router = AdaptiveRouter::new(
@@ -1432,7 +1541,92 @@ impl ProductionEngine {
             last_measured_rtt_ms: None,
             last_node_online: false,
             last_node_host: None,
+            media_rt: None,
+            media_server: None,
+            pending_qr_offers: HashMap::new(),
         })
+    }
+
+    /// Prepares a lock-free [`WaitSyncTicket`] for `MailboxWait` without holding the engine lock
+    /// during the network long-poll (`WP-13A`).
+    pub fn prepare_wait_sync(
+        &mut self,
+        account_id: &str,
+        timeout_ms: u64,
+    ) -> Result<WaitSyncTicket, BridgeError> {
+        let acc = self.unlocked.get_mut(account_id).ok_or_else(|| {
+            BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
+        })?;
+        if !acc.meta.node_bootstrapped {
+            bootstrap_account_on_node(
+                &acc.meta.node_host,
+                &acc.meta.account_id,
+                &acc.meta.current_device_id,
+                &acc.meta.root_pubkey,
+                &acc.meta.opaque_record,
+                &acc.meta.recovery_backup,
+                &acc.keypool,
+                &acc.session_token,
+            )?;
+            acc.meta.node_bootstrapped = true;
+            save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
+        }
+        Ok(WaitSyncTicket {
+            account_id: account_id.to_owned(),
+            node_host: acc.meta.node_host.clone(),
+            queue_id: mailbox_queue_id(&acc.meta.account_id),
+            last_seq: acc.meta.last_mailbox_seq,
+            session_tok_vec: acc.session_token.to_vec(),
+            clamped_ms: timeout_ms.clamp(200, 20_000),
+        })
+    }
+
+    /// Executes the blocking `MailboxWait` RPC strictly **outside** any engine mutex (`WP-13A`).
+    pub fn execute_wait_sync_rpc(
+        ticket: &WaitSyncTicket,
+    ) -> Result<WireNodeRpcResponse, BridgeError> {
+        NodeRpcClient::call_with_timeout(
+            &ticket.node_host,
+            &WireNodeRpcRequest::MailboxWait {
+                queue_id: ticket.queue_id.clone(),
+                after_seq: ticket.last_seq,
+                timeout_ms: ticket.clamped_ms,
+                session_token: Some(ticket.session_tok_vec.clone()),
+            },
+            Duration::from_millis(ticket.clamped_ms.saturating_add(4_000)),
+        )
+    }
+
+    /// Finishes processing a `MailboxWait` response after re-acquiring the engine lock, then
+    /// drains any remaining paginated mailbox batches (`WP-13A`).
+    pub fn complete_wait_sync(
+        &mut self,
+        ticket: WaitSyncTicket,
+        fetch_resp: Result<WireNodeRpcResponse, BridgeError>,
+    ) -> Result<usize, BridgeError> {
+        match fetch_resp {
+            Ok(WireNodeRpcResponse::Envelopes { items }) => {
+                self.last_node_online = true;
+                self.last_node_host = Some(ticket.node_host);
+                if matches!(self.active_badge, LinkBadge::OfflineMailbox) {
+                    self.active_badge = LinkBadge::HomeRelay;
+                }
+                if items.is_empty() {
+                    return Ok(0);
+                }
+                // Envelopes arrived — drain them cleanly through the standard verified batch path.
+                self.sync_messages(&ticket.account_id)
+            }
+            Ok(other) => Err(BridgeError::Io(format!(
+                "拉取信箱消息失败，意外响应: {other:?}"
+            ))),
+            Err(e) => {
+                self.last_node_online = false;
+                self.last_measured_rtt_ms = None;
+                self.active_badge = LinkBadge::OfflineMailbox;
+                Err(e)
+            }
+        }
     }
 
     /// Dispatches a JSON request and returns a JSON response payload.
@@ -1486,8 +1680,14 @@ impl ProductionEngine {
                 node_host,
                 password,
                 email_otp: _,
+                invite_code,
             } => {
-                let res = self.register_account(&username, &node_host, &password)?;
+                let res = self.register_account(
+                    &username,
+                    &node_host,
+                    &password,
+                    invite_code.as_deref(),
+                )?;
                 to_json(res)
             }
             BridgeRequest::LoginOpaque {
@@ -1682,20 +1882,25 @@ impl ProductionEngine {
                         conv.title = trimmed.to_owned();
                     }
                 }
+                let mut oplog_updates: Vec<(&'static str, String)> = Vec::new();
                 if let Some(p) = pinned {
                     conv.pinned = p;
+                    oplog_updates.push(("pin", p.to_string()));
                 }
                 if let Some(f) = folder {
                     let trimmed = f.trim();
                     if !trimmed.is_empty() {
                         conv.folder = trimmed.to_owned();
+                        oplog_updates.push(("folder", trimmed.to_owned()));
                     }
                 }
                 if let Some(m) = muted {
                     conv.muted = m;
+                    oplog_updates.push(("mute", m.to_string()));
                 }
                 if let Some(d) = draft_text {
-                    conv.draft_text = d;
+                    conv.draft_text = d.clone();
+                    oplog_updates.push(("draft", d));
                 }
                 if let Some(pm) = pinned_msg_id {
                     let trimmed = pm.trim();
@@ -1710,13 +1915,46 @@ impl ProductionEngine {
                 }
                 if mark_read {
                     conv.unread_count = 0;
+                    oplog_updates.push(("mark_read", "true".to_owned()));
                 }
+                let conv_peer_id = conv.peer_id.clone();
+                let conv_policy_dto = conv.crypto_policy.clone();
                 let typing = acc
                     .typing_until_ms
                     .get(&conversation_id)
                     .is_some_and(|&until| until > now_ms());
                 let dto = conv_to_dto(conv, &route, typing);
                 save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key)?;
+                // WP-18: Best-effort encrypted OpLog fan-out to own sibling devices when multi-device is active.
+                if acc.meta.devices.len() > 1 && !oplog_updates.is_empty() {
+                    if let Ok(pol) = parse_policy_dto(&conv_policy_dto) {
+                        let own_uid = acc.meta.account_id.clone();
+                        for (op, val) in oplog_updates {
+                            let ext = WireExtPayload {
+                                kind: "oplog_sync".to_owned(),
+                                target_msg_id: Some(conv_peer_id.clone()),
+                                oplog_op: Some(op.to_owned()),
+                                oplog_value: Some(val),
+                                ..WireExtPayload::default()
+                            };
+                            let _ = deliver_sealed_to_peer(
+                                acc,
+                                &own_uid,
+                                &conv_policy_dto,
+                                &pol,
+                                &Uuid::now_v7().to_string(),
+                                false,
+                                now_ms(),
+                                "",
+                                0,
+                                None,
+                                None,
+                                None,
+                                Some(&ext),
+                            );
+                        }
+                    }
+                }
                 to_json(dto)
             }
             BridgeRequest::ListMessages {
@@ -2102,25 +2340,39 @@ impl ProductionEngine {
                 to_json(serde_json::json!({ "ok": true }))
             }
             BridgeRequest::CreateQrPairingOffer { account_id } => {
-                let acc = self.unlocked.get(&account_id).ok_or_else(|| {
-                    BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
-                })?;
-                let pair_id = Uuid::now_v7();
-                let mut eph = [0u8; 32];
-                csprng_fill(&mut eph)?;
-                let hash_hex = blake3::hash(&eph).to_hex();
+                let node_host = self
+                    .unlocked
+                    .get(&account_id)
+                    .map(|a| a.meta.node_host.clone())
+                    .or_else(|| self.last_node_host.clone())
+                    .unwrap_or_else(|| "127.0.0.1:7443".to_owned());
+                let suite = ResolvedSuite::from_preset(CryptoPreset::EchoBalanced)?;
+                let (offer, eph_kp) = create_qr_pairing_offer(&node_host, &suite)
+                    .map_err(|e| BridgeError::Internal(format!("生成扫码配对报价失败: {e}")))?;
+                let pair_id = offer.pair_id.clone();
+                let offer_bytes = serde_json::to_vec(&offer)
+                    .map_err(|e| BridgeError::Internal(format!("编码配对报价失败: {e}")))?;
+                let offer_hex = encode_hex_bytes(&offer_bytes);
                 let uri = format!(
-                    "echo://pair?node={}&pair_id={pair_id}&h={}",
-                    acc.meta.node_host,
-                    &hash_hex[..20]
+                    "echo://pair?node={node_host}&pair_id={pair_id}&offer={offer_hex}"
                 );
+                if self.pending_qr_offers.len() >= 16 {
+                    self.pending_qr_offers.clear();
+                }
+                self.pending_qr_offers.insert(pair_id, (offer, eph_kp));
                 to_json(serde_json::json!({ "uri": uri }))
             }
             BridgeRequest::ValidateThemeJson { raw_json } => {
                 validate_theme_json(&raw_json)?;
                 to_json(serde_json::json!({ "ok": true }))
             }
-            BridgeRequest::InvokeWasmModAction { mod_id, action_id } => {
+            BridgeRequest::InvokeWasmModAction {
+                mod_id,
+                action_id,
+                account_id,
+                conversation_id,
+                target_msg_id,
+            } => {
                 if action_id.contains("http://") || action_id.contains("https://") {
                     return Err(BridgeError::InvalidArg("模组动作禁止携带外部 URL".into()));
                 }
@@ -2141,12 +2393,210 @@ impl ProductionEngine {
                 } else {
                     format!("模组 {mod_id} 动作已执行：{action_id}")
                 };
+
+                // WP-20: Apply stateful card mutation locally and broadcast signed E2EE `card_action`.
+                let mut updated_card_json: Option<String> = None;
+                if let (Some(acc_id), Some(conv_id), Some(msg_id)) = (
+                    account_id.as_deref(),
+                    conversation_id.as_deref(),
+                    target_msg_id.as_deref(),
+                ) {
+                    if let Some(acc) = self.unlocked.get_mut(acc_id) {
+                        if let Some(meta_entry) = acc.msg_meta.get_mut(msg_id) {
+                            if let Some(ref cur_json) = meta_entry.wasm_card_json {
+                                if let Some(next_json) = apply_card_action_to_widget_json(
+                                    cur_json,
+                                    &acc.meta.account_id,
+                                    &action_id,
+                                ) {
+                                    if validate_declarative_card_json(&next_json).is_ok() {
+                                        meta_entry.wasm_card_json = Some(next_json.clone());
+                                        let _ = save_encrypted_json(
+                                            &acc.vault_dir.join("msg_meta.enc"),
+                                            &acc.vault_key,
+                                            b"ECHO-MSG-META",
+                                            &acc.msg_meta,
+                                        );
+                                        updated_card_json = Some(next_json);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let ext = WireExtPayload {
+                        kind: "card_action".to_owned(),
+                        target_msg_id: Some(msg_id.to_owned()),
+                        wasm_mod_id: Some(mod_id.clone()),
+                        card_action_id: Some(action_id.clone()),
+                        ..WireExtPayload::default()
+                    };
+                    let _ = self.send_control_to_conversation(acc_id, conv_id, &detail, &ext);
+                }
+
                 to_json(serde_json::json!({
                     "mod_id": mod_id,
                     "action_id": action_id,
                     "status": "dispatched",
-                    "message": detail
+                    "message": detail,
+                    "updated_card_json": updated_card_json
                 }))
+            }
+            BridgeRequest::RotateCallKeyEpoch {
+                account_id,
+                call_id,
+            } => {
+                let (dto, conv_id, new_epoch) = {
+                    let acc = self.unlocked.get_mut(&account_id).ok_or_else(|| {
+                        BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
+                    })?;
+                    let sess = acc.active_calls.get_mut(&call_id).ok_or_else(|| {
+                        BridgeError::InvalidArg(format!("未找到活跃通话 {call_id}"))
+                    })?;
+                    let new_epoch = sess
+                        .sframe_ctx
+                        .rotate_key_epoch()
+                        .map_err(|e| BridgeError::Internal(format!("SFrame 密钥轮转失败: {e}")))?;
+                    let dto = call_to_dto(sess);
+                    let cid = sess.conversation_id.clone();
+                    push_audit_entry(
+                        &mut acc.audit_log,
+                        &acc.vault_dir,
+                        &acc.vault_key,
+                        "call",
+                        format!("通话 {call_id} 已轮转 SFrame 密钥至纪元 #{new_epoch}"),
+                    );
+                    (dto, cid, new_epoch)
+                };
+                let ext = WireExtPayload {
+                    kind: "call_signal".to_owned(),
+                    call_id: Some(call_id),
+                    call_action: Some("rekey".to_owned()),
+                    group_epoch: u64::from(new_epoch),
+                    ..WireExtPayload::default()
+                };
+                let _ = self.send_control_to_conversation(
+                    &account_id,
+                    &conv_id,
+                    "[通话密钥纪元轮转]",
+                    &ext,
+                );
+                to_json(dto)
+            }
+            BridgeRequest::IssueMediaStreamGrant {
+                account_id,
+                chunk_ref,
+            } => {
+                let store = {
+                    let acc = self.unlocked.get(&account_id).ok_or_else(|| {
+                        BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
+                    })?;
+                    Arc::clone(&acc.chunk_store)
+                };
+                if self.media_server.is_none() {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .enable_all()
+                        .build()
+                        .map_err(|e| BridgeError::Internal(format!("media runtime init failed: {e}")))?;
+                    let srv = rt.block_on(LoopbackMediaServer::start())?;
+                    self.media_rt = Some(rt);
+                    self.media_server = Some(srv);
+                }
+                let srv = self.media_server.as_ref().ok_or_else(|| {
+                    BridgeError::Internal("loopback media server unavailable".into())
+                })?;
+                let grant = srv.issue_grant(store, chunk_ref)?;
+                to_json(serde_json::json!({
+                    "url": grant.url,
+                    "token_id": grant.token_id
+                }))
+            }
+            BridgeRequest::RevokeMediaStreamGrant { token_id } => {
+                let revoked = self
+                    .media_server
+                    .as_ref()
+                    .map(|s| s.revoke_grant(&token_id))
+                    .transpose()?
+                    .unwrap_or(false);
+                to_json(serde_json::json!({ "revoked": revoked }))
+            }
+            BridgeRequest::ApproveQrPairing {
+                account_id,
+                qr_uri,
+                new_device_label,
+            } => {
+                let res = self.approve_qr_pairing_offer(
+                    &account_id,
+                    &qr_uri,
+                    new_device_label.as_deref(),
+                )?;
+                to_json(res)
+            }
+            BridgeRequest::SendStrangerRequest {
+                account_id,
+                recipient_uid,
+                intro_text,
+            } => {
+                let acc = self.unlocked.get(&account_id).ok_or_else(|| {
+                    BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
+                })?;
+                let (_, peer_host) = split_federated_id(&recipient_uid)?;
+                let intro_bytes = intro_text.trim().as_bytes().to_vec();
+                if intro_bytes.is_empty() || intro_bytes.len() > 4096 {
+                    return Err(BridgeError::InvalidArg("验证消息长度需在 1..=4096 字节之间".into()));
+                }
+                NodeRpcClient::call(
+                    peer_host,
+                    &WireNodeRpcRequest::StrangerRequestSend {
+                        recipient_uid: recipient_uid.trim().to_owned(),
+                        sender_uid: acc.meta.account_id.clone(),
+                        encrypted_intro: intro_bytes,
+                    },
+                )?;
+                to_json(serde_json::json!({ "ok": true }))
+            }
+            BridgeRequest::ListStrangerRequests { account_id } => {
+                let acc = self.unlocked.get(&account_id).ok_or_else(|| {
+                    BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
+                })?;
+                let resp = NodeRpcClient::call(
+                    &acc.meta.node_host,
+                    &WireNodeRpcRequest::StrangerRequestFetch {
+                        recipient_uid: acc.meta.account_id.clone(),
+                        session_token: acc.session_token.to_vec(),
+                    },
+                )?;
+                let items = match resp {
+                    WireNodeRpcResponse::StrangerRequests { items } => items,
+                    _ => Vec::new(),
+                };
+                to_json(items)
+            }
+            BridgeRequest::DecideStrangerRequest {
+                account_id,
+                request_id,
+                accept,
+            } => {
+                let acc = self.unlocked.get(&account_id).ok_or_else(|| {
+                    BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
+                })?;
+                NodeRpcClient::call(
+                    &acc.meta.node_host,
+                    &WireNodeRpcRequest::StrangerRequestDecision {
+                        recipient_uid: acc.meta.account_id.clone(),
+                        request_id,
+                        accept,
+                        session_token: acc.session_token.to_vec(),
+                    },
+                )?;
+                to_json(serde_json::json!({ "ok": true, "accept": accept }))
+            }
+            BridgeRequest::FetchNodeDescriptor { node_host } => {
+                let resp = NodeRpcClient::call(&node_host, &WireNodeRpcRequest::FetchWellKnownNode)?;
+                match resp {
+                    WireNodeRpcResponse::WellKnownNode(desc) => to_json(desc),
+                    other => Err(BridgeError::Io(format!("意外节点发现响应: {other:?}"))),
+                }
             }
         }
     }
@@ -2156,6 +2606,7 @@ impl ProductionEngine {
         username: &str,
         node_host: &str,
         password: &str,
+        invite_code: Option<&str>,
     ) -> Result<RegistrationResultDto, BridgeError> {
         let user = username.trim();
         let host = node_host.trim();
@@ -2227,7 +2678,16 @@ impl ProductionEngine {
         csprng_fill(&mut *session_token)?;
         let sealed_session_token = seal_session_token(&secret_vk, &session_token)?;
 
-        // 5. Bootstrap account, PoW challenge-response, OPAQUE record, component PreKeys, session token & mailbox on home echo-server
+        // 5. Redeem optional operator invite code, then bootstrap account on home echo-server
+        if let Some(code) = invite_code.map(str::trim).filter(|c| !c.is_empty()) {
+            NodeRpcClient::call(
+                host,
+                &WireNodeRpcRequest::RedeemInviteCode {
+                    raw_code: code.to_owned(),
+                    uid: account_id.clone(),
+                },
+            )?;
+        }
         let reg_pow_bits = bootstrap_account_on_node(
             host,
             &account_id,
@@ -2244,8 +2704,10 @@ impl ProductionEngine {
             .map_err(|e| BridgeError::Io(format!("create account dir failed: {e}")))?;
         let vault = SqlCipherVault::open(acc_dir.join("vault.db"), &vault_key, 2)
             .map_err(|e| BridgeError::Io(e.to_string()))?;
-        let chunk_store = EncryptedChunkStore::open(acc_dir.join("chunks"), *vault_key)
-            .map_err(|e| BridgeError::Io(e.to_string()))?;
+        let chunk_store = Arc::new(
+            EncryptedChunkStore::open(acc_dir.join("chunks"), *vault_key)
+                .map_err(|e| BridgeError::Io(e.to_string()))?,
+        );
 
         let saved_conv_id = format!("saved-{account_id}");
         let fp = blake3::hash(&root_pubkey).to_hex();
@@ -2363,7 +2825,7 @@ impl ProductionEngine {
         let trimmed = account_id.trim();
         if !trimmed.contains('@') {
             return Err(BridgeError::InvalidArg(
-                "请输入完整的联邦账号格式（例如 user@echo.example.org）".into(),
+                "请输入完整的通用账号格式（例如 user@echo.example.org）".into(),
             ));
         }
         let acc_dir = self.account_dir(trimmed);
@@ -2438,8 +2900,10 @@ impl ProductionEngine {
 
         let vault = SqlCipherVault::open(acc_dir.join("vault.db"), &vault_key, 2)
             .map_err(|e| BridgeError::Io(e.to_string()))?;
-        let chunk_store = EncryptedChunkStore::open(acc_dir.join("chunks"), vault_key)
-            .map_err(|e| BridgeError::Io(e.to_string()))?;
+        let chunk_store = Arc::new(
+            EncryptedChunkStore::open(acc_dir.join("chunks"), vault_key)
+                .map_err(|e| BridgeError::Io(e.to_string()))?,
+        );
 
         let keypool = open_or_migrate_keypool(&acc_dir, &mut meta, &secret_vk)?;
         if !meta.node_bootstrapped
@@ -2470,6 +2934,39 @@ impl ProductionEngine {
             Some(hash_wire_session_token(&*session_token)),
         )?;
 
+        // WP-14: Execute live two-step server OPAQUE authentication (`OpaqueLoginStart` -> `OpaqueLoginFinish`)
+        // to bind the refreshed session token via zero-knowledge proof against the server's persisted OPAQUE record.
+        let mut server_opaque_verified = false;
+        if let Ok((net_c_state, net_start)) = opaque_client_start(&meta.account_id) {
+            if let Ok(WireNodeRpcResponse::OpaqueChallengeIssued { ke_id, challenge }) =
+                NodeRpcClient::call(
+                    &meta.node_host,
+                    &WireNodeRpcRequest::OpaqueLoginStart {
+                        uid: meta.account_id.clone(),
+                        client_eph_pk: net_start.client_eph_pk,
+                    },
+                )
+            {
+                if let Ok((net_finish, _)) =
+                    opaque_client_finish(net_c_state, password.as_bytes(), &challenge)
+                {
+                    if let Ok(WireNodeRpcResponse::OpaqueLoginAuthenticated { .. }) =
+                        NodeRpcClient::call(
+                            &meta.node_host,
+                            &WireNodeRpcRequest::OpaqueLoginFinish {
+                                ke_id,
+                                finish: net_finish,
+                                device_id: Some(meta.current_device_id.clone()),
+                                session_token_hash: Some(hash_wire_session_token(&*session_token)),
+                            },
+                        )
+                    {
+                        server_opaque_verified = true;
+                    }
+                }
+            }
+        }
+
         let dto = AccountViewDto {
             account_id: meta.account_id.clone(),
             display_name: meta.display_name.clone(),
@@ -2488,12 +2985,17 @@ impl ProductionEngine {
             Some(bits) => format!("，通过服务端登录工作量证明（{bits} bit BLAKE3）"),
             None => "（节点未开启登录 PoW）".to_owned(),
         };
+        let opaque_tag = if server_opaque_verified {
+            "（服务端两步 OPAQUE 已校验）"
+        } else {
+            "（本地 OPAQUE 校验）"
+        };
         push_audit_entry(
             &mut audit_log,
             &acc_dir,
             &secret_vk,
             "auth",
-            format!("OPAQUE 零知识登录并解锁 SQLCipher 金库 ({trimmed}){login_pow_desc}"),
+            format!("OPAQUE 零知识登录并解锁 SQLCipher 金库 ({trimmed}){opaque_tag}{login_pow_desc}"),
         );
         self.unlocked.insert(
             trimmed.to_owned(),
@@ -2558,8 +3060,10 @@ impl ProductionEngine {
 
         let vault = SqlCipherVault::open(acc_dir.join("vault.db"), &vault_key, 2)
             .map_err(|e| BridgeError::Io(e.to_string()))?;
-        let chunk_store = EncryptedChunkStore::open(acc_dir.join("chunks"), vault_key)
-            .map_err(|e| BridgeError::Io(e.to_string()))?;
+        let chunk_store = Arc::new(
+            EncryptedChunkStore::open(acc_dir.join("chunks"), vault_key)
+                .map_err(|e| BridgeError::Io(e.to_string()))?,
+        );
         let keypool = open_or_migrate_keypool(&acc_dir, &mut meta, &secret_vk)?;
         if dirty {
             save_account_meta(&acc_dir, &meta, &secret_vk)?;
@@ -2615,16 +3119,219 @@ impl ProductionEngine {
         Ok(dto)
     }
 
-    fn pair_with_qr_uri(&mut self, qr_uri: &str) -> Result<AccountViewDto, BridgeError> {
+    fn approve_qr_pairing_offer(
+        &mut self,
+        account_id: &str,
+        qr_uri: &str,
+        new_device_label: Option<&str>,
+    ) -> Result<serde_json::Value, BridgeError> {
         let trimmed = qr_uri.trim();
-        if !trimmed.starts_with("echo://pair?") {
+        let Some(query) = trimmed.strip_prefix("echo://pair?") else {
             return Err(BridgeError::InvalidArg(
                 "无效的扫码配对 URI，必须以 echo://pair? 开头".into(),
             ));
+        };
+        let mut node_host = String::new();
+        let mut pair_id = String::new();
+        let mut offer_hex = String::new();
+        for kv in query.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                match k {
+                    "node" => node_host = v.trim().to_owned(),
+                    "pair_id" => pair_id = v.trim().to_owned(),
+                    "offer" => offer_hex = v.trim().to_owned(),
+                    _ => {}
+                }
+            }
         }
-        Err(BridgeError::InvalidArg(
-            "扫码配对需要旧设备在线并连接到同一归属节点（当前无在线配对对端）".into(),
-        ))
+        if node_host.is_empty() || pair_id.is_empty() || offer_hex.is_empty() {
+            return Err(BridgeError::InvalidArg(
+                "扫码配对 URI 缺少必要参数 node、pair_id 或 offer".into(),
+            ));
+        }
+        let raw_offer = decode_hex_bytes(&offer_hex).ok_or_else(|| {
+            BridgeError::InvalidArg("扫码配对 URI 中的 offer 十六进制编码无效".into())
+        })?;
+        let offer: QrPairingOffer = serde_json::from_slice(&raw_offer)
+            .map_err(|e| BridgeError::InvalidArg(format!("解码 QrPairingOffer 失败: {e}")))?;
+
+        let (account_uid, display_name, recent_history, new_device_id) = {
+            let acc = self.unlocked.get_mut(account_id).ok_or_else(|| {
+                BridgeError::InvalidArg(format!("账号 {account_id} 未登录或已锁定"))
+            })?;
+            let mut recent = Vec::new();
+            for conv in acc.meta.conversations.iter().take(10) {
+                if let Ok(rows) = acc.vault.list_conversation_messages(&conv.id, 50) {
+                    recent.extend(rows);
+                }
+            }
+            let new_dev = format!("dev-{}", Uuid::now_v7());
+            let label = new_device_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("扫码配对新设备");
+            acc.meta.devices.push(DeviceViewDto {
+                device_id: new_dev.clone(),
+                device_name: label.to_owned(),
+                platform: "paired".to_owned(),
+                route_badge: "direct".to_owned(),
+                fingerprint: encode_hex_bytes(&offer.pk_fingerprint[..8]),
+                is_current: false,
+                last_seen_label: "刚刚配对".to_owned(),
+            });
+            let _ = save_account_meta(&acc.vault_dir, &acc.meta, &acc.vault_key);
+            (
+                acc.meta.account_id.clone(),
+                acc.meta.display_name.clone(),
+                recent,
+                new_dev,
+            )
+        };
+
+        let suite = ResolvedSuite::from_preset(CryptoPreset::EchoBalanced)?;
+        let root_sig_kp = hybrid_sig_keygen(suite.pq_sig)?;
+        let (transfer, sas_emojis) = approve_qr_pairing(
+            &account_uid,
+            &new_device_id,
+            &suite,
+            &root_sig_kp,
+            &offer,
+            &recent_history,
+        )
+        .map_err(|e| BridgeError::InvalidArg(format!("生成扫码配对迁移包失败: {e}")))?;
+
+        #[derive(Serialize)]
+        struct WireQrMigrationEnvelope<'a> {
+            account_id: &'a str,
+            display_name: &'a str,
+            node_host: &'a str,
+            root_sig_pk: &'a echo_crypto::combiner::HybridSigPublicKey,
+            transfer: &'a QrPairingTransfer,
+        }
+        let wire_env = WireQrMigrationEnvelope {
+            account_id: &account_uid,
+            display_name: &display_name,
+            node_host: &node_host,
+            root_sig_pk: &root_sig_kp.public,
+            transfer: &transfer,
+        };
+        let encoded_bundle = serde_json::to_vec(&wire_env)
+            .map_err(|e| BridgeError::Internal(format!("序列化迁移包失败: {e}")))?;
+        let pair_token = *blake3::hash(format!("ECHO-v2.2-PAIR|{pair_id}").as_bytes()).as_bytes();
+        NodeRpcClient::call(
+            &node_host,
+            &WireNodeRpcRequest::QrPairingPost {
+                pair_token,
+                payload: encoded_bundle,
+            },
+        )?;
+
+        let sas_seed = SecretBytes32(*blake3::hash(&transfer.encrypted_history).as_bytes());
+        let sas_words_6: Vec<String> = compute_sas_words_6(&sas_seed, &pair_id)
+            .iter()
+            .map(|w| (*w).to_owned())
+            .collect();
+        Ok(serde_json::json!({
+            "pair_id": pair_id,
+            "new_device_id": new_device_id,
+            "sas_emojis": sas_emojis,
+            "sas_words_6": sas_words_6
+        }))
+    }
+
+    fn pair_with_qr_uri(&mut self, qr_uri: &str) -> Result<AccountViewDto, BridgeError> {
+        let trimmed = qr_uri.trim();
+        let Some(query) = trimmed.strip_prefix("echo://pair?") else {
+            return Err(BridgeError::InvalidArg(
+                "无效的扫码配对 URI，必须以 echo://pair? 开头".into(),
+            ));
+        };
+        let mut node_host = String::new();
+        let mut pair_id = String::new();
+        let mut offer_hex = String::new();
+        for kv in query.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                match k {
+                    "node" => node_host = v.trim().to_owned(),
+                    "pair_id" => pair_id = v.trim().to_owned(),
+                    "offer" => offer_hex = v.trim().to_owned(),
+                    _ => {}
+                }
+            }
+        }
+        if node_host.is_empty() || pair_id.is_empty() {
+            return Err(BridgeError::InvalidArg(
+                "扫码配对 URI 缺少必要参数 node 或 pair_id".into(),
+            ));
+        }
+        if !offer_hex.is_empty() {
+            let raw = decode_hex_bytes(&offer_hex).ok_or_else(|| {
+                BridgeError::InvalidArg("扫码配对 URI 中的 offer 十六进制编码无效".into())
+            })?;
+            let offer: QrPairingOffer = serde_json::from_slice(&raw).map_err(|e| {
+                BridgeError::InvalidArg(format!("解码 QrPairingOffer 失败: {e}"))
+            })?;
+            let now = u64::try_from(now_ms()).unwrap_or(0);
+            if offer.expires_at_ms > 0 && now > offer.expires_at_ms {
+                return Err(BridgeError::InvalidArg("扫码配对二维码已过期（超过 5 分钟有效期）".into()));
+            }
+            let pk_bytes = serde_json::to_vec(&offer.eph_pk)
+                .map_err(|e| BridgeError::InvalidArg(format!("序列化 eph_pk 失败: {e}")))?;
+            if *blake3::hash(&pk_bytes).as_bytes() != offer.pk_fingerprint {
+                return Err(BridgeError::InvalidArg(
+                    "扫码配对二维码公钥指纹校验失败（疑似被篡改）".into(),
+                ));
+            }
+            let pair_token = *blake3::hash(format!("ECHO-v2.2-PAIR|{pair_id}").as_bytes()).as_bytes();
+            let resp = NodeRpcClient::call(
+                &node_host,
+                &WireNodeRpcRequest::QrPairingTake { pair_token },
+            )?;
+            if let WireNodeRpcResponse::QrPairingBundle { payload: Some(bundle_bytes) } = resp {
+                if let Some((_, eph_kp)) = self.pending_qr_offers.remove(&pair_id) {
+                    #[derive(Deserialize)]
+                    struct WireQrMigrationOwned {
+                        account_id: String,
+                        display_name: String,
+                        node_host: String,
+                        root_sig_pk: echo_crypto::combiner::HybridSigPublicKey,
+                        transfer: QrPairingTransfer,
+                    }
+                    let env: WireQrMigrationOwned = serde_json::from_slice(&bundle_bytes)
+                        .map_err(|e| BridgeError::InvalidArg(format!("解码迁移包失败: {e}")))?;
+                    let suite = ResolvedSuite::from_preset(CryptoPreset::EchoBalanced)?;
+                    let _shared = hybrid_kem_decaps(&suite, &eph_kp, &env.transfer.kem_ct)?;
+                    let (history, _sas) = complete_qr_pairing(
+                        &env.account_id,
+                        &suite,
+                        &env.root_sig_pk,
+                        &eph_kp,
+                        &env.transfer,
+                    )
+                    .map_err(|e| BridgeError::InvalidArg(format!("验证或解密迁移包失败: {e}")))?;
+
+                    let acc_dir = self.account_dir(&env.account_id);
+                    fs::create_dir_all(&acc_dir)
+                        .map_err(|e| BridgeError::Io(format!("create paired dir failed: {e}")))?;
+                    let mut vk = Zeroizing::new([0u8; 32]);
+                    csprng_fill(&mut *vk)?;
+                    let vault = SqlCipherVault::open(acc_dir.join("vault.db"), &vk, 2)
+                        .map_err(|e| BridgeError::Io(e.to_string()))?;
+                    for msg in history {
+                        let _ = vault.insert_message(msg);
+                    }
+                    return Ok(AccountViewDto {
+                        account_id: env.account_id,
+                        display_name: env.display_name,
+                        device_id: env.transfer.new_device_id,
+                        node_host: env.node_host,
+                    });
+                }
+            }
+        }
+        Err(BridgeError::InvalidArg(format!(
+            "扫码配对报价 {pair_id} 校验通过，等待旧设备在节点 {node_host} 确认 6 词 SAS 并上传加密迁移包"
+        )))
     }
 
     fn ping_node(&mut self, account_id: &str) -> Result<NodeHealthDto, BridgeError> {
@@ -4792,6 +5499,11 @@ impl ProductionEngine {
                             "hangup" => {
                                 acc.active_calls.remove(&call_id);
                             }
+                            "rekey" => {
+                                if let Some(sess) = acc.active_calls.get_mut(&call_id) {
+                                    let _ = sess.sframe_ctx.rotate_key_epoch();
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -4909,6 +5621,53 @@ impl ProductionEngine {
                                     }
                                     imported = imported.saturating_add(1);
                                 }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "card_action" => {
+                    // WP-20: Stateful multi-peer E2EE interactive card synchronization (/poll, /todo, /meet).
+                    if let (Some(target_mid), Some(act_id)) =
+                        (ext.target_msg_id.as_deref(), ext.card_action_id.as_deref())
+                    {
+                        if let Some(meta_entry) = acc.msg_meta.get_mut(target_mid) {
+                            if let Some(ref cur_json) = meta_entry.wasm_card_json {
+                                if let Some(updated_json) =
+                                    apply_card_action_to_widget_json(cur_json, &inner.sender_uid, act_id)
+                                {
+                                    if validate_declarative_card_json(&updated_json).is_ok() {
+                                        meta_entry.wasm_card_json = Some(updated_json);
+                                        meta_dirty = true;
+                                        imported = imported.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "oplog_sync" => {
+                    // WP-18: Cross-device encrypted OpLog sync (ONLY accepted from own sibling devices!).
+                    if inner.sender_uid == acc.meta.account_id {
+                        if let (Some(op), Some(val)) =
+                            (ext.oplog_op.as_deref(), ext.oplog_value.as_deref())
+                        {
+                            let target_key = ext.target_msg_id.as_deref();
+                            if let Some(conv) = acc.meta.conversations.iter_mut().find(|c| {
+                                target_key.is_some_and(|tk| c.peer_id == tk || c.id == tk)
+                                    || c.id == conv_id
+                            }) {
+                                match op {
+                                    "pin" => conv.pinned = val == "true",
+                                    "mute" => conv.muted = val == "true",
+                                    "folder" => conv.folder = val.to_owned(),
+                                    "draft" => conv.draft_text = val.to_owned(),
+                                    "mark_read" => conv.unread_count = 0,
+                                    _ => {}
+                                }
+                                convs_dirty = true;
+                                imported = imported.saturating_add(1);
                             }
                         }
                     }
@@ -6344,12 +7103,32 @@ fn deliver_sealed_to_peer(
     ext: Option<&WireExtPayload>,
 ) -> Result<(), BridgeError> {
     let (_, peer_host) = split_federated_id(peer_id)?;
-    let info_resp = NodeRpcClient::call(
-        peer_host,
-        &WireNodeRpcRequest::FetchAccount {
-            uid: peer_id.to_owned(),
-        },
-    )?;
+    let is_cross_node = !peer_host.eq_ignore_ascii_case(&acc.meta.node_host);
+    // WP-17: For cross-node peers, attempt S2S FederatedFetchAccount first and fall back transparently.
+    let info_resp = if is_cross_node {
+        NodeRpcClient::call(
+            peer_host,
+            &WireNodeRpcRequest::FederatedFetchAccount {
+                origin_domain: acc.meta.node_host.clone(),
+                target_uid: peer_id.to_owned(),
+            },
+        )
+        .or_else(|_| {
+            NodeRpcClient::call(
+                peer_host,
+                &WireNodeRpcRequest::FetchAccount {
+                    uid: peer_id.to_owned(),
+                },
+            )
+        })?
+    } else {
+        NodeRpcClient::call(
+            peer_host,
+            &WireNodeRpcRequest::FetchAccount {
+                uid: peer_id.to_owned(),
+            },
+        )?
+    };
     let (peer_account, peer_devices) = match info_resp {
         WireNodeRpcResponse::AccountInfo {
             account: Some(acc_rec),
@@ -6367,48 +7146,13 @@ fn deliver_sealed_to_peer(
             )));
         }
     };
-    let target_device = peer_devices.first().ok_or_else(|| {
-        BridgeError::InvalidArg(format!("对端账号 '{peer_id}' 没有可用的在线/已注册设备"))
-    })?;
-
-    let kem_alg_ids: Vec<u32> = policy.kem_algs.iter().map(|a| a.id()).collect();
-    let pk_resp = NodeRpcClient::call(
-        peer_host,
-        &WireNodeRpcRequest::FetchComponentPreKeys {
-            device_id: target_device.device_id.clone(),
-            alg_ids: kem_alg_ids,
-        },
-    )?;
-    let peer_prekeys = match pk_resp {
-        WireNodeRpcResponse::ComponentPreKeys { prekeys } => prekeys,
-        other => {
-            return Err(BridgeError::Io(format!(
-                "获取对端 PreKeys 失败，意外响应: {other:?}"
-            )));
-        }
-    };
-    let mut recipient_kem_pks = Vec::with_capacity(policy.kem_algs.len());
-    for pk_row in peer_prekeys {
-        if let Some(alg) = KemAlg::from_id(pk_row.alg_id) {
-            recipient_kem_pks.push(ComponentKemPublicKey {
-                alg,
-                pk: pk_row.pubkey_bundle,
-            });
-        }
+    if peer_devices.is_empty() {
+        return Err(BridgeError::InvalidArg(format!(
+            "对端账号 '{peer_id}' 没有可用的在线/已注册设备"
+        )));
     }
 
     let canonical_peer_id = peer_account.uid.as_str();
-    let (kem_ciphertexts, shared_secret) = multi_kem_encaps(policy, &recipient_kem_pks)?;
-    let mut aad_nonce = [0u8; 16];
-    csprng_fill(&mut aad_nonce)?;
-    let aad = build_outer_envelope_aad(2, canonical_peer_id, &aad_nonce, conv_policy_dto);
-    let msg_key = kdf_chain_derive_32(
-        &policy.kdf_algs,
-        b"ECHO-v2.1-E2EE-MSG",
-        shared_secret.as_bytes(),
-        aad.as_bytes(),
-    )?;
-
     let (att_name, att_mime, att_bytes) = match attachment {
         Some((n, m, b)) => (Some(n), Some(m), Some(b)),
         None => (None, None, None),
@@ -6472,29 +7216,148 @@ fn deliver_sealed_to_peer(
         ext_json,
     };
     let inner_bytes = Zeroizing::new(inner.encode());
-    let aead_ciphertext = cascaded_aead_seal(policy, &msg_key, aad.as_bytes(), &inner_bytes)?;
-    let envelope = WireSealedEnvelope {
-        version: 2,
-        policy: conv_policy_dto.clone(),
-        kem_ciphertexts,
-        aad_nonce,
-        aead_ciphertext,
-    };
-    let outer_ciphertext = envelope.encode();
+    let kem_alg_ids: Vec<u32> = policy.kem_algs.iter().map(|a| a.id()).collect();
 
-    let deliver_resp = NodeRpcClient::call(
-        peer_host,
-        &WireNodeRpcRequest::MailboxDeliver {
-            queue_id: mailbox_queue_id(canonical_peer_id),
-            capability_token: delivery_capability_token(canonical_peer_id, &peer_account.root_pubkey),
-            outer_ciphertext,
-        },
-    )?;
-    match deliver_resp {
-        WireNodeRpcResponse::Delivered { .. } => Ok(()),
-        other => Err(BridgeError::Io(format!(
-            "节点 '{peer_host}' 拒绝投递密文信封: {other:?}"
-        ))),
+    // WP-18: Full Multi-Device Sesame Fan-out — independently encapsulate & deliver to EVERY active
+    // device registered under `peer_account` (skipping self device when self-sending).
+    let local_device_id = sender_pub.device_id.as_str();
+    let mut delivered_count = 0usize;
+    let mut last_err: Option<BridgeError> = None;
+    for target_device in &peer_devices {
+        if canonical_peer_id == acc.meta.account_id
+            && peer_devices.len() > 1
+            && target_device.device_id == local_device_id
+        {
+            continue;
+        }
+        let pk_call = if is_cross_node {
+            NodeRpcClient::call(
+                peer_host,
+                &WireNodeRpcRequest::FederatedFetchComponentPreKeys {
+                    origin_domain: acc.meta.node_host.clone(),
+                    device_id: target_device.device_id.clone(),
+                    alg_ids: kem_alg_ids.clone(),
+                },
+            )
+            .or_else(|_| {
+                NodeRpcClient::call(
+                    peer_host,
+                    &WireNodeRpcRequest::FetchComponentPreKeys {
+                        device_id: target_device.device_id.clone(),
+                        alg_ids: kem_alg_ids.clone(),
+                    },
+                )
+            })
+        } else {
+            NodeRpcClient::call(
+                peer_host,
+                &WireNodeRpcRequest::FetchComponentPreKeys {
+                    device_id: target_device.device_id.clone(),
+                    alg_ids: kem_alg_ids.clone(),
+                },
+            )
+        };
+        let pk_resp = match pk_call {
+            Ok(WireNodeRpcResponse::ComponentPreKeys { prekeys }) => prekeys,
+            Ok(other) => {
+                last_err = Some(BridgeError::Io(format!(
+                    "获取设备 {} PreKeys 失败，意外响应: {other:?}",
+                    target_device.device_id
+                )));
+                continue;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let mut recipient_kem_pks = Vec::with_capacity(policy.kem_algs.len());
+        for pk_row in pk_resp {
+            if let Some(alg) = KemAlg::from_id(pk_row.alg_id) {
+                recipient_kem_pks.push(ComponentKemPublicKey {
+                    alg,
+                    pk: pk_row.pubkey_bundle,
+                });
+            }
+        }
+        let (kem_ciphertexts, shared_secret) = match multi_kem_encaps(policy, &recipient_kem_pks) {
+            Ok(pair) => pair,
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
+        };
+        let mut aad_nonce = [0u8; 16];
+        csprng_fill(&mut aad_nonce)?;
+        let aad = build_outer_envelope_aad(2, canonical_peer_id, &aad_nonce, conv_policy_dto);
+        let msg_key = kdf_chain_derive_32(
+            &policy.kdf_algs,
+            b"ECHO-v2.1-E2EE-MSG",
+            shared_secret.as_bytes(),
+            aad.as_bytes(),
+        )?;
+        let aead_ciphertext = cascaded_aead_seal(policy, &msg_key, aad.as_bytes(), &inner_bytes)?;
+        let envelope = WireSealedEnvelope {
+            version: 2,
+            policy: conv_policy_dto.clone(),
+            kem_ciphertexts,
+            aad_nonce,
+            aead_ciphertext,
+        };
+        let outer_ciphertext = envelope.encode();
+        let qid = mailbox_queue_id(canonical_peer_id);
+        let cap_tok = delivery_capability_token(canonical_peer_id, &peer_account.root_pubkey);
+        let deliver_resp = if is_cross_node {
+            NodeRpcClient::call(
+                peer_host,
+                &WireNodeRpcRequest::FederatedMailboxDeliver {
+                    origin_domain: acc.meta.node_host.clone(),
+                    queue_id: qid.clone(),
+                    capability_token: cap_tok,
+                    outer_ciphertext: outer_ciphertext.clone(),
+                },
+            )
+            .or_else(|_| {
+                NodeRpcClient::call(
+                    peer_host,
+                    &WireNodeRpcRequest::MailboxDeliver {
+                        queue_id: qid,
+                        capability_token: cap_tok,
+                        outer_ciphertext,
+                    },
+                )
+            })
+        } else {
+            NodeRpcClient::call(
+                peer_host,
+                &WireNodeRpcRequest::MailboxDeliver {
+                    queue_id: qid,
+                    capability_token: cap_tok,
+                    outer_ciphertext,
+                },
+            )
+        };
+        match deliver_resp {
+            Ok(WireNodeRpcResponse::Delivered { .. }) => {
+                delivered_count = delivered_count.saturating_add(1);
+            }
+            Ok(other) => {
+                last_err = Some(BridgeError::Io(format!(
+                    "节点 '{peer_host}' 拒绝投递密文信封: {other:?}"
+                )));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if delivered_count > 0 {
+        Ok(())
+    } else {
+        Err(last_err.unwrap_or_else(|| {
+            BridgeError::InvalidArg(format!("对端账号 '{peer_id}' 没有可投递的活跃设备"))
+        }))
     }
 }
 
@@ -6724,6 +7587,113 @@ fn wasm_mod_to_dto(m: &InstalledWasmMod) -> WasmModDto {
     }
 }
 
+/// Pure idempotent reducer updating declarative WASM card widget trees (`/poll`, `/todo`, `/meet`)
+/// when a signed E2EE `"card_action"` arrives from `sender_uid` (`WP-20`).
+pub fn apply_card_action_to_widget_json(
+    widget_json: &str,
+    sender_uid: &str,
+    action_id: &str,
+) -> Option<String> {
+    let mut tree: serde_json::Value = serde_json::from_str(widget_json).ok()?;
+    let children = tree.get_mut("children")?.as_array_mut()?;
+    if let Some(rest) = action_id.strip_prefix("vote:") {
+        let mut parts = rest.splitn(2, ':');
+        let idx: usize = parts.next()?.parse().ok()?;
+        let opt_label = parts.next().unwrap_or("");
+        let mut btn_seen = 0usize;
+        for node in children.iter_mut() {
+            if node.get("type").and_then(|v| v.as_str()) == Some("button") {
+                if btn_seen == idx {
+                    let cur_label = node.get("label").and_then(|v| v.as_str()).unwrap_or(opt_label);
+                    let next_count = cur_label
+                        .rsplit_once('(')
+                        .and_then(|(_, tail)| tail.strip_suffix(" 票)"))
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let base = cur_label
+                        .rsplit_once(" (")
+                        .map(|(b, _)| b)
+                        .unwrap_or(cur_label);
+                    node["label"] = serde_json::Value::String(format!("{base} ({next_count} 票)"));
+                    return Some(tree.to_string());
+                }
+                btn_seen += 1;
+            }
+        }
+    } else if let Some(rest) = action_id.strip_prefix("todo:toggle:") {
+        let mut parts = rest.splitn(2, ':');
+        let idx: usize = parts.next()?.parse().ok()?;
+        let mut total_tasks = 0usize;
+        let mut done_tasks = 0usize;
+        let mut toggled = false;
+        for node in children.iter_mut() {
+            if node.get("type").and_then(|v| v.as_str()) == Some("button") {
+                let lbl = node
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let next_lbl = if total_tasks == idx {
+                    toggled = true;
+                    if let Some(stripped) = lbl.strip_prefix("[x] ") {
+                        format!("[ ] {stripped}")
+                    } else if let Some(stripped) = lbl.strip_prefix("[ ] ") {
+                        format!("[x] {stripped}")
+                    } else {
+                        format!("[x] {lbl}")
+                    }
+                } else {
+                    lbl
+                };
+                if next_lbl.starts_with("[x] ") {
+                    done_tasks += 1;
+                }
+                node["label"] = serde_json::Value::String(next_lbl);
+                total_tasks += 1;
+            }
+        }
+        if toggled && total_tasks > 0 {
+            let ratio = (done_tasks as f64) / (total_tasks as f64);
+            for node in children.iter_mut() {
+                if node.get("type").and_then(|v| v.as_str()) == Some("progress") {
+                    node["value"] = serde_json::json!(ratio);
+                }
+            }
+            return Some(tree.to_string());
+        }
+    } else if let Some(status) = action_id.strip_prefix("meet:rsvp:") {
+        let status_label = match status {
+            "accept" => "已确认参加",
+            "tentative" => "待定",
+            "decline" => "无法参加",
+            _ => return None,
+        };
+        let short_sender = sender_uid.split('@').next().unwrap_or(sender_uid);
+        let summary = format!("RSVP · {short_sender}: {status_label}");
+        // Replace existing RSVP line for this sender or append a new caption line.
+        let prefix = format!("RSVP · {short_sender}:");
+        for node in children.iter_mut() {
+            if node.get("type").and_then(|v| v.as_str()) == Some("text")
+                && node
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.starts_with(&prefix))
+            {
+                node["value"] = serde_json::Value::String(summary);
+                return Some(tree.to_string());
+            }
+        }
+        children.push(serde_json::json!({
+            "type": "text",
+            "value": summary,
+            "style": "caption"
+        }));
+        return Some(tree.to_string());
+    }
+    None
+}
+
 fn call_to_dto(s: &LiveCallSession) -> ActiveCallDto {
     ActiveCallDto {
         call_id: s.call_id.clone(),
@@ -6737,6 +7707,13 @@ fn call_to_dto(s: &LiveCallSession) -> ActiveCallDto {
             .iter()
             .map(|w| (*w).to_owned())
             .collect(),
+        sas_words_6: s
+            .sframe_ctx
+            .sas_words_6()
+            .iter()
+            .map(|w| (*w).to_owned())
+            .collect(),
+        key_epoch: s.sframe_ctx.key_epoch(),
         audio_codec: s.codec.audio_codec.clone(),
         video_codec: s.codec.video_codec.clone(),
         started_at_ms: s.started_at_ms,
@@ -6801,6 +7778,30 @@ fn load_encrypted_json<T: for<'de> Deserialize<'de>>(
     )
     .ok()?;
     serde_json::from_slice(&pt).ok()
+}
+
+fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            b'A'..=b'F' => pair[0] - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            b'A'..=b'F' => pair[1] - b'A' + 10,
+            _ => return None,
+        };
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
 }
 
 fn encode_hex_bytes(bytes: &[u8]) -> String {

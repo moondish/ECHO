@@ -4,7 +4,11 @@
 pub mod mariadb;
 pub mod memory_hot;
 pub mod migrate;
+#[cfg(feature = "store-mariadb-redis")]
+pub mod mysql_live;
 pub mod redis_hot;
+#[cfg(feature = "store-mariadb-redis")]
+pub mod redis_live;
 pub mod sqlite;
 
 use std::path::Path;
@@ -168,6 +172,9 @@ pub struct AuthStoreConfig {
     /// Optional login-specific PoW difficulty bits (`0..=32`) overriding `pow_difficulty_bits`.
     #[serde(default)]
     pub login_pow_bits: Option<u8>,
+    /// Whether registration requires a valid single-use operator invite code (`WP-15`).
+    #[serde(default)]
+    pub require_invite_code: bool,
 }
 
 impl Default for AuthStoreConfig {
@@ -180,8 +187,145 @@ impl Default for AuthStoreConfig {
             pow_difficulty_bits: default_pow_difficulty_bits(),
             registration_pow_bits: None,
             login_pow_bits: None,
+            require_invite_code: false,
         }
     }
+}
+
+fn default_max_s2s_rps() -> u32 {
+    100
+}
+
+fn default_node_host() -> String {
+    "localhost:7443".to_owned()
+}
+
+/// Cross-node S2S Federation configuration (`WP-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationConfig {
+    /// Master switch enabling S2S federated RPCs (`FederatedFetchAccount`, `FederatedMailboxDeliver`, etc.).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Canonical domain/host advertised by this node in `.well-known/echo-node`.
+    #[serde(default = "default_node_host")]
+    pub node_host: String,
+    /// Optional explicit domain allowlist (if non-empty, ONLY listed domains are accepted).
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Explicit domain denylist (always rejected even if `allowed_domains` is empty).
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+    /// Per-remote-domain S2S rate limit (requests per second).
+    #[serde(default = "default_max_s2s_rps")]
+    pub max_s2s_rps: u32,
+}
+
+impl Default for FederationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_host: default_node_host(),
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_s2s_rps: default_max_s2s_rps(),
+        }
+    }
+}
+
+impl FederationConfig {
+    /// Checks whether a remote `origin_domain` is authorized under this node's federation policy.
+    pub fn check_domain_allowed(&self, origin_domain: &str) -> Result<(), ServerError> {
+        if !self.enabled {
+            return Err(ServerError::Unauthorized(
+                "federation is disabled on this node".into(),
+            ));
+        }
+        let canon = origin_domain.trim().to_ascii_lowercase();
+        if canon.is_empty() || canon.len() > 253 || canon.contains('/') || canon.contains('@') {
+            return Err(ServerError::InvalidRequest(format!(
+                "invalid federation origin domain '{origin_domain}'"
+            )));
+        }
+        if self
+            .blocked_domains
+            .iter()
+            .any(|d| d.trim().eq_ignore_ascii_case(&canon))
+        {
+            return Err(ServerError::Unauthorized(format!(
+                "federation domain '{origin_domain}' is blocked by node policy"
+            )));
+        }
+        if !self.allowed_domains.is_empty()
+            && !self
+                .allowed_domains
+                .iter()
+                .any(|d| d.trim().eq_ignore_ascii_case(&canon))
+        {
+            return Err(ServerError::Unauthorized(format!(
+                "federation domain '{origin_domain}' is not in node allowlist"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Public `.well-known/echo-node` discovery descriptor returned by `FetchWellKnownNode` (`WP-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WellKnownNodeDescriptor {
+    /// Canonical node host identifier.
+    pub node_host: String,
+    /// Protocol version advertised by this node (`"2.2"`).
+    pub protocol_version: String,
+    /// Whether S2S federation is enabled.
+    pub federation_enabled: bool,
+    /// Whether registration requires an operator invite code.
+    pub require_invite_code: bool,
+    /// Active registration PoW difficulty bits (`None` if disabled).
+    pub registration_pow_bits: Option<u8>,
+}
+
+/// Operator-issued registration invite code record (`WP-15`, stores ONLY BLAKE3 hash of raw code).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteCodeRecord {
+    /// `BLAKE3("ECHO-v2.2-INVITE|" || raw_code)`.
+    pub code_hash: [u8; 32],
+    /// Operator label / note.
+    pub label: String,
+    /// Maximum redemptions allowed (`1` = single-use).
+    pub max_uses: u32,
+    /// Current redemption count.
+    pub uses: u32,
+    /// Whether operator revoked this code.
+    pub revoked: bool,
+    /// Creation timestamp (Unix ms).
+    pub created_at: u64,
+    /// Optional expiration timestamp (Unix ms).
+    pub expires_at: Option<u64>,
+}
+
+/// Persistent opaque stranger contact request queued in `StrangerRequestBox` (`WP-15`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrangerRequestRecord {
+    /// Unique request identifier.
+    pub request_id: String,
+    /// Recipient federated UID.
+    pub recipient_uid: String,
+    /// Sender federated UID.
+    pub sender_uid: String,
+    /// Opaque E2EE encrypted introduction payload (capped at 4 KiB).
+    pub encrypted_intro: Vec<u8>,
+    /// Created timestamp (Unix ms).
+    pub created_at: u64,
+    /// Expiration timestamp (Unix ms).
+    pub expires_at: u64,
+}
+
+/// Computes the canonical 32-byte keyed-domain BLAKE3 hash of a raw invite code.
+pub fn hash_invite_code(raw_code: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ECHO-v2.2-INVITE|");
+    h.update(raw_code.trim().as_bytes());
+    *h.finalize().as_bytes()
 }
 
 impl AuthStoreConfig {
@@ -213,6 +357,9 @@ pub struct StoreConfig {
     pub redis: RedisStoreConfig,
     /// Registration & anti-abuse settings.
     pub auth: AuthStoreConfig,
+    /// Cross-node S2S federation settings (`WP-17`).
+    #[serde(default)]
+    pub federation: FederationConfig,
 }
 
 impl StoreConfig {
@@ -337,6 +484,24 @@ impl StoreConfig {
                         )));
                     }
                     cfg.auth.login_pow_bits = Some(raw as u8);
+                }
+                ("auth", "require_invite_code") => {
+                    cfg.auth.require_invite_code = parse_toml_bool(val, "require_invite_code")?;
+                }
+                ("federation", "enabled") => {
+                    cfg.federation.enabled = parse_toml_bool(val, "enabled")?;
+                }
+                ("federation", "node_host") => {
+                    cfg.federation.node_host = parse_toml_string(val)?;
+                }
+                ("federation", "allowed_domains") => {
+                    cfg.federation.allowed_domains = parse_toml_string_array(val)?;
+                }
+                ("federation", "blocked_domains") => {
+                    cfg.federation.blocked_domains = parse_toml_string_array(val)?;
+                }
+                ("federation", "max_s2s_rps") => {
+                    cfg.federation.max_s2s_rps = parse_toml_u32(val, "max_s2s_rps")?;
                 }
                 (sec, k) => {
                     return Err(ServerError::InvalidRequest(format!(

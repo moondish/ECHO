@@ -19,7 +19,15 @@ class DevicesPage extends ConsumerStatefulWidget {
 class _DevicesPageState extends ConsumerState<DevicesPage> {
   List<DeviceSummary> _devices = const [];
   String? _qrOffer;
+  String? _approveStatus;
+  final _approveUriCtrl = TextEditingController();
   bool _loading = true;
+
+  @override
+  void dispose() {
+    _approveUriCtrl.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -48,6 +56,33 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     if (!confirmed) return;
     final offer = await ref.read(echoApiProvider).createQrPairingOffer(widget.accountId);
     if (mounted) setState(() => _qrOffer = offer);
+  }
+
+  Future<void> _approvePairing() async {
+    final uri = _approveUriCtrl.text.trim();
+    if (uri.isEmpty) return;
+    final s = ref.read(stringsProvider);
+    final confirmed = await EchoPlatformServices.requestPresenceConfirmation(
+      s.t('devices.qrConfirm'),
+      context: context,
+      confirmLabel: s.t('common.confirm'),
+      cancelLabel: s.t('common.cancel'),
+    );
+    if (!confirmed) return;
+    try {
+      final res = await ref.read(echoApiProvider).approveQrPairing(widget.accountId, uri);
+      _approveUriCtrl.clear();
+      await _reload();
+      if (mounted) {
+        setState(
+          () => _approveStatus = s.t('devices.approveSuccess', {
+            'sas': res.sasWords6.join(' · '),
+          }),
+        );
+      }
+    } on Object catch (e) {
+      if (mounted) setState(() => _approveStatus = e.toString());
+    }
   }
 
   Future<void> _revoke(DeviceSummary device) async {
@@ -117,6 +152,25 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                         color: tokens.accentPqcBadge,
                       ),
                     ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                MiuixTextField(
+                  controller: _approveUriCtrl,
+                  useLabelAsPlaceholder: true,
+                  label: s.t('devices.approveUriLabel'),
+                  singleLine: true,
+                ),
+                const SizedBox(height: 8),
+                MiuixTextButton(
+                  s.t('devices.approveButton'),
+                  onPressed: _approvePairing,
+                ),
+                if (_approveStatus != null) ...[
+                  const SizedBox(height: 8),
+                  MiuixText(
+                    _approveStatus!,
+                    style: TextStyle(fontSize: 12, color: tokens.accentPqcBadge),
                   ),
                 ],
               ],

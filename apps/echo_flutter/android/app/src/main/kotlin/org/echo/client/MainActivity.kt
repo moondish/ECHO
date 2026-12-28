@@ -54,6 +54,9 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                         result.success(null)
                     }
+                    "getFilesDir" -> {
+                        result.success(filesDir.absolutePath)
+                    }
                     "confirmPresence" -> {
                         // Fail closed: require the device screen-lock credential (PIN / pattern /
                         // password / biometric) via KeyguardManager. Never returns `true` without it.

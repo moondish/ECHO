@@ -267,6 +267,22 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     }
   }
 
+  void _jumpToMessage(String msgId, List<MessageView> messages) {
+    setState(() => _highlightedMsgId = msgId);
+    final idx = messages.indexWhere((m) => m.msgId == msgId);
+    if (idx < 0 || !_scrollCtrl.hasClients) return;
+    final maxExtent = _scrollCtrl.position.maxScrollExtent;
+    if (maxExtent <= 0 || messages.length <= 1) return;
+    final target = (maxExtent * (idx / (messages.length - 1))).clamp(0.0, maxExtent);
+    unawaited(
+      _scrollCtrl.animateTo(
+        target,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      ),
+    );
+  }
+
   Future<void> _selectConversation(String accountId, ConversationSummary conv) async {
     _touchActivity();
     ref.read(selectedConversationIdProvider.notifier).state = conv.id;
@@ -922,6 +938,17 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                   .endCall(accountId, activeCalls.first.callId);
                               ref.invalidate(activeCallsProvider);
                             },
+                            onRotateKey: () async {
+                              try {
+                                final updated = await ref
+                                    .read(echoApiProvider)
+                                    .rotateCallKeyEpoch(accountId, activeCalls.first.callId);
+                                ref.invalidate(activeCallsProvider);
+                                _showToast('SFrame E#${updated.keyEpoch}');
+                              } on Object catch (e) {
+                                _showToast(e.toString(), isError: true);
+                              }
+                            },
                           ),
                         Expanded(
                           child: LayoutBuilder(
@@ -1027,8 +1054,29 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                       onBack: () =>
                                           ref.read(selectedConversationIdProvider.notifier).state =
                                               null,
-                                      onToggleDetailPanel: () =>
-                                          setState(() => _showDetailPanel = !_showDetailPanel),
+                                      onToggleDetailPanel: () {
+                                        if (constraints.maxWidth >= 1120) {
+                                          setState(() => _showDetailPanel = !_showDetailPanel);
+                                        } else {
+                                          unawaited(
+                                            showModalBottomSheet<void>(
+                                              context: context,
+                                              isScrollControlled: true,
+                                              backgroundColor: tokens.surfaceBgPrimary,
+                                              builder: (sheetCtx) => SizedBox(
+                                                height: MediaQuery.of(sheetCtx).size.height * 0.78,
+                                                child: _buildDetailPanel(
+                                                  accountId,
+                                                  activeConv,
+                                                  messages,
+                                                  tokens,
+                                                  s,
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                      },
                                       onOpenCryptoQuiz: () =>
                                           _openCryptoQuiz(accountId, activeConv, tokens),
                                       onStartVoiceCall: () async {
@@ -1167,11 +1215,23 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                         ref.invalidate(conversationsProvider);
                                       },
                                       onSaveAttachment: (msg) => _saveAttachment(accountId, msg),
-                                      onWasmCardAction: (modId, actionId) async {
+                                      onWasmCardAction: (msgId, modId, actionId) async {
                                         try {
                                           final res = await ref
                                               .read(echoApiProvider)
-                                              .invokeWasmModAction(modId, actionId);
+                                              .invokeWasmModAction(
+                                                modId,
+                                                actionId,
+                                                accountId: accountId,
+                                                conversationId: activeConv.id,
+                                                targetMsgId: msgId,
+                                              );
+                                          ref.invalidate(
+                                            messagesProvider((
+                                              accountId: accountId,
+                                              conversationId: activeConv.id,
+                                            )),
+                                          );
                                           _showToast(res);
                                         } on Object catch (e) {
                                           _showToast(e.toString(), isError: true);
@@ -1179,11 +1239,19 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                       },
                                       onJumpToBottom: () => _scrollToBottom(),
                                       onJumpToMessage: (mid) =>
-                                          setState(() => _highlightedMsgId = mid),
+                                          _jumpToMessage(mid, messages),
                                     );
 
                               if (!isDesktop) {
-                                return activeConv == null ? sidebar : stage;
+                                if (activeConv != null) {
+                                  return stage;
+                                }
+                                return Column(
+                                  children: [
+                                    Expanded(child: sidebar),
+                                    _buildMobileBottomNav(accountId, tokens, s),
+                                  ],
+                                );
                               }
 
                               return Row(
@@ -1209,111 +1277,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                   ),
                                   Expanded(child: stage),
                                   if (showDetail && activeConv != null)
-                                    ConversationDetailPanel(
-                                      accountId: accountId,
-                                      conversation: activeConv,
-                                      messages: messages,
-                                      tokens: tokens,
-                                      strings: s,
-                                      api: ref.read(echoApiProvider),
-                                      onEditCryptoPolicy: () =>
-                                          _openCryptoQuiz(accountId, activeConv, tokens),
-                                      onChangeTtl: (ttl) async {
-                                        await ref.read(echoApiProvider).updateConversationMeta(
-                                              accountId: accountId,
-                                              conversationId: activeConv.id,
-                                              disappearingTtlSecs: ttl,
-                                            );
-                                        ref.invalidate(conversationsProvider);
-                                      },
-                                      onToggleMute: () async {
-                                        await ref.read(echoApiProvider).updateConversationMeta(
-                                              accountId: accountId,
-                                              conversationId: activeConv.id,
-                                              muted: !activeConv.muted,
-                                            );
-                                        ref.invalidate(conversationsProvider);
-                                      },
-                                      onSaveAttachment: (msg) => _saveAttachment(accountId, msg),
-                                      onGroupAddMember: (memberId) async {
-                                        try {
-                                          final info = await ref
-                                              .read(echoApiProvider)
-                                              .groupAddMember(accountId, activeConv.id, memberId);
-                                          final key = (
-                                            accountId: accountId,
-                                            conversationId: activeConv.id,
-                                          );
-                                          ref.invalidate(groupInfoProvider(key));
-                                          ref.invalidate(messagesProvider(key));
-                                          ref.invalidate(conversationsProvider);
-                                          _showToast(
-                                            s.t('home.groupMemberAdded', {
-                                              'member': memberId,
-                                              'epoch': info.epoch,
-                                            }),
-                                          );
-                                        } on Object catch (e) {
-                                          _showToast(e.toString(), isError: true);
-                                        }
-                                      },
-                                      onGroupRemoveMember: (memberId) async {
-                                        try {
-                                          final info = await ref
-                                              .read(echoApiProvider)
-                                              .groupRemoveMember(
-                                                accountId,
-                                                activeConv.id,
-                                                memberId,
-                                              );
-                                          final key = (
-                                            accountId: accountId,
-                                            conversationId: activeConv.id,
-                                          );
-                                          ref.invalidate(groupInfoProvider(key));
-                                          ref.invalidate(messagesProvider(key));
-                                          ref.invalidate(conversationsProvider);
-                                          _showToast(
-                                            s.t('home.groupMemberRemoved', {
-                                              'member': memberId,
-                                              'epoch': info.epoch,
-                                            }),
-                                          );
-                                        } on Object catch (e) {
-                                          _showToast(e.toString(), isError: true);
-                                        }
-                                      },
-                                      onGroupUpdateAnnouncement: (ann) async {
-                                        await ref
-                                            .read(echoApiProvider)
-                                            .groupUpdateAnnouncement(accountId, activeConv.id, ann);
-                                        ref.invalidate(
-                                          groupInfoProvider((
-                                            accountId: accountId,
-                                            conversationId: activeConv.id,
-                                          )),
-                                        );
-                                        ref.invalidate(conversationsProvider);
-                                        _showToast(s.t('home.groupAnnouncementSaved'));
-                                      },
-                                      onGroupToggleRelay: (enabled) async {
-                                        await ref.read(echoApiProvider).groupSetRelay(
-                                              accountId,
-                                              activeConv.id,
-                                              enabled: enabled,
-                                            );
-                                        ref.invalidate(
-                                          groupInfoProvider((
-                                            accountId: accountId,
-                                            conversationId: activeConv.id,
-                                          )),
-                                        );
-                                        ref.invalidate(topologyGraphProvider);
-                                        _showToast(s.t('home.groupRelaySaved'));
-                                      },
-                                      onJumpToMessage: (mid) =>
-                                          setState(() => _highlightedMsgId = mid),
-                                    ),
+                                    _buildDetailPanel(accountId, activeConv, messages, tokens, s),
                                 ],
                               );
                             },
@@ -1349,6 +1313,152 @@ class _HomeShellState extends ConsumerState<HomeShell> {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildDetailPanel(
+    String accountId,
+    ConversationSummary activeConv,
+    List<MessageView> messages,
+    EchoThemeTokens tokens,
+    EchoStrings s,
+  ) {
+    return ConversationDetailPanel(
+      accountId: accountId,
+      conversation: activeConv,
+      messages: messages,
+      tokens: tokens,
+      strings: s,
+      api: ref.read(echoApiProvider),
+      onEditCryptoPolicy: () => _openCryptoQuiz(accountId, activeConv, tokens),
+      onChangeTtl: (ttl) async {
+        await ref.read(echoApiProvider).updateConversationMeta(
+              accountId: accountId,
+              conversationId: activeConv.id,
+              disappearingTtlSecs: ttl,
+            );
+        ref.invalidate(conversationsProvider);
+      },
+      onToggleMute: () async {
+        await ref.read(echoApiProvider).updateConversationMeta(
+              accountId: accountId,
+              conversationId: activeConv.id,
+              muted: !activeConv.muted,
+            );
+        ref.invalidate(conversationsProvider);
+      },
+      onSaveAttachment: (msg) => _saveAttachment(accountId, msg),
+      onGroupAddMember: (memberId) async {
+        try {
+          final info = await ref
+              .read(echoApiProvider)
+              .groupAddMember(accountId, activeConv.id, memberId);
+          final key = (accountId: accountId, conversationId: activeConv.id);
+          ref.invalidate(groupInfoProvider(key));
+          ref.invalidate(messagesProvider(key));
+          ref.invalidate(conversationsProvider);
+          _showToast(
+            s.t('home.groupMemberAdded', {'member': memberId, 'epoch': info.epoch}),
+          );
+        } on Object catch (e) {
+          _showToast(e.toString(), isError: true);
+        }
+      },
+      onGroupRemoveMember: (memberId) async {
+        try {
+          final info = await ref
+              .read(echoApiProvider)
+              .groupRemoveMember(accountId, activeConv.id, memberId);
+          final key = (accountId: accountId, conversationId: activeConv.id);
+          ref.invalidate(groupInfoProvider(key));
+          ref.invalidate(messagesProvider(key));
+          ref.invalidate(conversationsProvider);
+          _showToast(
+            s.t('home.groupMemberRemoved', {'member': memberId, 'epoch': info.epoch}),
+          );
+        } on Object catch (e) {
+          _showToast(e.toString(), isError: true);
+        }
+      },
+      onGroupUpdateAnnouncement: (ann) async {
+        await ref
+            .read(echoApiProvider)
+            .groupUpdateAnnouncement(accountId, activeConv.id, ann);
+        ref.invalidate(
+          groupInfoProvider((accountId: accountId, conversationId: activeConv.id)),
+        );
+        ref.invalidate(conversationsProvider);
+        _showToast(s.t('home.groupAnnouncementSaved'));
+      },
+      onGroupToggleRelay: (enabled) async {
+        await ref.read(echoApiProvider).groupSetRelay(
+              accountId,
+              activeConv.id,
+              enabled: enabled,
+            );
+        ref.invalidate(
+          groupInfoProvider((accountId: accountId, conversationId: activeConv.id)),
+        );
+        ref.invalidate(topologyGraphProvider);
+        _showToast(s.t('home.groupRelaySaved'));
+      },
+      onJumpToMessage: (mid) => _jumpToMessage(mid, messages),
+    );
+  }
+
+  Widget _buildMobileBottomNav(
+    String accountId,
+    EchoThemeTokens tokens,
+    EchoStrings s,
+  ) {
+    return Container(
+      height: 58,
+      decoration: BoxDecoration(
+        color: tokens.surfaceBgPrimary,
+        border: Border(top: BorderSide(color: tokens.borderSubtle)),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceAround,
+        children: [
+          _railItem(Icons.chat_bubble_outline, s.t('home.railChats'), true, tokens, () {}),
+          _railItem(
+            Icons.extension_outlined,
+            s.t('home.railMods'),
+            false,
+            tokens,
+            () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => WasmModsPage(accountId: accountId)),
+            ),
+          ),
+          _railItem(
+            Icons.hub_outlined,
+            s.t('home.railTopology'),
+            false,
+            tokens,
+            () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const TopologySettingsPage()),
+            ),
+          ),
+          _railItem(
+            Icons.devices_outlined,
+            s.t('home.railDevices'),
+            false,
+            tokens,
+            () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => DevicesPage(accountId: accountId)),
+            ),
+          ),
+          _railItem(
+            Icons.settings_outlined,
+            s.t('common.settings'),
+            false,
+            tokens,
+            () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
+            ),
+          ),
+        ],
       ),
     );
   }

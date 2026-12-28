@@ -2,10 +2,27 @@
 //! probe for discovering public IPv4/IPv6 endpoints and NAT behavior without touching user data.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 
 use crate::error::NetError;
+
+/// Default STUN UDP probe timeout.
+pub const DEFAULT_STUN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Classified NAT mapping behavior discovered by probing two distinct STUN reflectors (`WP-16`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatMappingBehavior {
+    /// Reflexive endpoint equals the local socket address (no NAT).
+    DirectPublic,
+    /// Two distinct STUN servers observed the exact same reflexive `(ip, port)` (Cone NAT, hole-punchable).
+    EndpointIndependent,
+    /// Two distinct STUN servers observed different reflexive ports/IPs (Symmetric NAT, needs relay/fallback).
+    AddressPortDependentSymmetric,
+    /// STUN probes timed out or failed (UDP blocked).
+    BlockedOrUnknown,
+}
 
 /// Default public STUN server pool (`PLAN_v2.1.md` §4.2, customizable by user).
 pub const DEFAULT_PUBLIC_STUN_POOL: [&str; 3] = [
@@ -123,11 +140,22 @@ pub fn decode_stun_binding_response(
     Err(NetError::Unreachable("STUN response missing XOR-MAPPED-ADDRESS".into()))
 }
 
-/// Probes a live UDP STUN server at `stun_addr` and returns the discovered reflexive [`SocketAddr`].
+/// Probes a live UDP STUN server at `stun_addr` with default timeout and source-address verification.
 pub async fn probe_stun_udp(
     socket: &UdpSocket,
     stun_addr: SocketAddr,
     tx_id: [u8; 12],
+) -> Result<SocketAddr, NetError> {
+    probe_stun_udp_with_timeout(socket, stun_addr, tx_id, DEFAULT_STUN_TIMEOUT).await
+}
+
+/// Probes a live UDP STUN server at `stun_addr` with explicit `timeout`, strictly verifying
+/// the responder's source [`SocketAddr`] matches `stun_addr` (ignoring spoofed packets, `WP-16`).
+pub async fn probe_stun_udp_with_timeout(
+    socket: &UdpSocket,
+    stun_addr: SocketAddr,
+    tx_id: [u8; 12],
+    timeout: Duration,
 ) -> Result<SocketAddr, NetError> {
     let req = encode_stun_binding_request(tx_id);
     socket
@@ -135,10 +163,59 @@ pub async fn probe_stun_udp(
         .await
         .map_err(|e| NetError::Unreachable(format!("STUN send failed: {e}")))?;
 
+    let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 256];
-    let (n, _) = socket
-        .recv_from(&mut buf)
-        .await
-        .map_err(|e| NetError::Unreachable(format!("STUN recv failed: {e}")))?;
-    decode_stun_binding_response(&buf[..n], &tx_id)
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(NetError::Unreachable(format!(
+                "STUN probe to {stun_addr} timed out"
+            )));
+        }
+        let recv_res = tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await;
+        let (n, from_addr) = match recv_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return Err(NetError::Unreachable(format!("STUN recv failed: {e}"))),
+            Err(_) => {
+                return Err(NetError::Unreachable(format!(
+                    "STUN probe to {stun_addr} timed out"
+                )))
+            }
+        };
+        if from_addr != stun_addr {
+            continue;
+        }
+        if let Ok(mapped) = decode_stun_binding_response(&buf[..n], &tx_id) {
+            return Ok(mapped);
+        }
+    }
+}
+
+/// Classifies NAT mapping behavior by probing two independent STUN reflectors from the same
+/// local UDP socket (`WP-16`).
+pub async fn classify_nat_behavior(
+    socket: &UdpSocket,
+    server_a: SocketAddr,
+    server_b: SocketAddr,
+    timeout: Duration,
+) -> (NatMappingBehavior, Option<SocketAddr>) {
+    let mut tx_a = [0u8; 12];
+    let mut tx_b = [0u8; 12];
+    let _ = getrandom::getrandom(&mut tx_a);
+    let _ = getrandom::getrandom(&mut tx_b);
+
+    let Ok(mapped_a) = probe_stun_udp_with_timeout(socket, server_a, tx_a, timeout).await else {
+        return (NatMappingBehavior::BlockedOrUnknown, None);
+    };
+    let Ok(mapped_b) = probe_stun_udp_with_timeout(socket, server_b, tx_b, timeout).await else {
+        return (NatMappingBehavior::EndpointIndependent, Some(mapped_a));
+    };
+
+    if socket.local_addr().ok() == Some(mapped_a) && mapped_a == mapped_b {
+        (NatMappingBehavior::DirectPublic, Some(mapped_a))
+    } else if mapped_a == mapped_b {
+        (NatMappingBehavior::EndpointIndependent, Some(mapped_a))
+    } else {
+        (NatMappingBehavior::AddressPortDependentSymmetric, Some(mapped_a))
+    }
 }

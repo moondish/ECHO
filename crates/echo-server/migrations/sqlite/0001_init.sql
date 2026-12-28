@@ -119,5 +119,39 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS idx_audit_events_uid_at
     ON audit_events(uid, at);
 
+CREATE INDEX IF NOT EXISTS idx_accounts_updated_at
+    ON accounts(updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_devices_updated_at
+    ON devices(updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_session_tokens_expires
+    ON session_tokens(expires_at);
+
+CREATE TABLE IF NOT EXISTS invite_codes (
+    code_hash BLOB PRIMARY KEY,
+    label TEXT NOT NULL,
+    max_uses INTEGER NOT NULL DEFAULT 1,
+    uses INTEGER NOT NULL DEFAULT 0,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS stranger_requests (
+    request_id TEXT PRIMARY KEY,
+    recipient_uid TEXT NOT NULL,
+    sender_uid TEXT NOT NULL,
+    encrypted_intro BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_stranger_recipient
+    ON stranger_requests(recipient_uid, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_stranger_expires
+    ON stranger_requests(expires_at);
+
 INSERT OR IGNORE INTO schema_migrations (version, applied_at)
 VALUES (1, CAST(strftime('%s', 'now') AS INTEGER) * 1000);

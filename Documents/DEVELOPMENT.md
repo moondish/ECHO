@@ -2,8 +2,8 @@
 
 本文档面向参与 **ECHO v2.1** 开发的开发者与 AI Agent，涵盖环境搭建、Monorepo 目录、开发工作流、动态库 C-ABI 规范、安全与性能红线、构建测试命令以及工作包推进顺序。
 
-> 总体架构见 [PLAN_v2.1.md](./PLAN_v2.1.md)；通信协议与路由见 [CPHelp.md](./CPHelp.md)；主题与模组见 [ThemePackageHelp.md](./ThemePackageHelp.md)；部署与打包见 [DEPLOYMENT.md](./DEPLOYMENT.md)。
-> `apps/echo_flutter` 为仓库唯一客户端，通过 `dart:ffi` 直接调用原生 `libecho_bridge`。
+> 全部文档入口见 [OVERVIEW.md](./OVERVIEW.md)；v2.1 基线架构见 [PLAN_v2.1.md](./PLAN_v2.1.md)；v2.2 加固与新功能计划见 [PLAN_v2.2.md](./PLAN_v2.2.md)；通信协议与路由见 [CPHelp.md](./CPHelp.md)；主题、语言包与模组见 [ThemePackageHelp.md](./ThemePackageHelp.md)；部署与打包见 [DEPLOYMENT.md](./DEPLOYMENT.md)。
+> `apps/echo_flutter` 为仓库唯一客户端，通过后台 Worker `Isolate` + 零代码生成 `dart:ffi` 直接调用原生 `libecho_bridge`。
 
 ---
 
@@ -74,8 +74,8 @@ flowchart BT
     Bridge["echo-bridge"] --> Core
     Server["echo-server"] --> Proto
     Server -->|"rlib, 仅 OPAQUE 服务端"| Crypto
-    Flutter["apps/echo_flutter"] -->|"FRB 生成的 Dart FFI"| Bridge
-    Core -.->|"运行时 dlopen, 非编译期链接"| Crypto
+    Flutter["apps/echo_flutter"] -->|"Worker Isolate + dart:ffi"| Bridge
+    Core -.->|"运行时 dlopen (规划中/WP-13D)"| Crypto
     Core -.-> Storage
     Core -.-> Net
     Core -.-> AV
@@ -84,8 +84,8 @@ flowchart BT
 
 **依赖原则**：
 1. 动态库 crate 只能依赖 `echo-ffi-abi` 与 `echo-proto`，禁止动态库之间互相链接。
-2. `echo-core` 在运行时加载动态库（虚线），不在编译期链接它们的 `cdylib`。
-3. Flutter 只依赖 `echo-bridge`；`presentation/` 层不得直接 import FRB 生成代码。
+2. `echo-core` 负责业务编排；按 `WP-13D` 策略，核心库随 `libecho_bridge` 静态合编减少 ABI 拷贝，音视频（`libecho_av`）与 WASM 沙箱（`libecho_wasm_runtime`）经 `libloading` 按需懒加载。
+3. Flutter 只依赖 `echo-bridge`；`presentation/` 层不得直接 import `dart:ffi` 或 `infrastructure/bridge/frb_bridge_api.dart`。
 
 ---
 
@@ -113,37 +113,37 @@ flowchart LR
 ```mermaid
 flowchart LR
     A["新增迁移脚本<br/>migrations/sqlite/ 与 migrations/mariadb/ 各一份"] --> B["实现 ServerStore trait 的两个后端"]
-    B --> C["cargo sqlx prepare<br/>生成离线查询元数据"]
-    C --> D["cargo test -p echo-server --features store-sqlite"]
-    D --> E["docker compose -f deploy/compose.test.yml up -d"]
-    E --> F["cargo test -p echo-server --features store-mariadb-redis"]
+    B --> C["cargo test -p echo-server --features store-sqlite"]
+    C --> D["docker compose -f deploy/docker-compose.yml up -d"]
+    D --> E["cargo test -p echo-server --features store-mariadb-redis"]
 ```
 
-- **两档同测**：每个 `ServerStore` 方法必须同时通过两档后端的同一套行为测试（`tests/store_conformance.rs` 以泛型方式运行）。
-- **热数据禁持久化**：`HotStore` 中标记为 `ephemeral` 的键空间必须写入 `store.redis.ephemeral_url` 指向的实例，测试中断言该实例 `CONFIG GET appendonly` 为 `no` 且 `save` 为空。
+- **两档同测**：每个 `ServerStore` 方法必须同时通过两档后端的行为与一致性测试（位于 `crates/echo-server/tests/store_persistence.rs`）。
+- **热数据禁持久化**：`HotStore` 中标记为 `ephemeral` 的键空间（`otp:`、`ke:`、`pair:`、`pow:`）必须写入无持久化实例，启动时 `assert_ephemeral_non_persistent()` 强校验。
 
 ### 3.3 路由层开发与网络仿真
 
 ```mermaid
 flowchart LR
-    A["route/policy.rs 决策表单测"] --> B["route/mesh.rs / tree.rs 单元测试<br/>(模拟时钟 + 模拟链路)"]
-    B --> C["netns 仿真拓扑<br/>scripts/netsim/*.sh"]
-    C --> D["tc netem 注入延迟 / 丢包 / 断链"]
-    D --> E["断言: 收敛时间 / 无环 / 每节点收包次数"]
+    A["route/policy.rs 决策表单测"] --> B["route/mesh.rs / tree.rs / cluster.rs 单测<br/>(模拟时钟 + 模拟链路)"]
+    B --> C["cargo test -p echo-core --test e2e_hybrid_topology"]
+    C --> D["cargo test -p echo-bridge --test e2e_server_messaging"]
 ```
 
-- 路由逻辑与真实 Socket 解耦：通过 `trait LinkLayer` 注入模拟链路，单测中使用确定性模拟时钟。
-- netns 仿真需要 root 或 `unshare -rn`，仅在 CI 专用 runner 或本地手动执行。
+- 路由逻辑与真实 Socket 解耦：通过 `trait LinkLayer` 注入模拟链路，单测中使用确定性模拟时钟；端到端混合拓扑与跨账号多跳转发分别由 `e2e_hybrid_topology.rs` 与 `e2e_server_messaging.rs` 验证。
 
 ---
 
 ## 4. 动态库与 C-ABI 开发铁律
 
 1. **统一 C-ABI 签名**：`crate-type = ["cdylib", "rlib"]`；导出 `#[no_mangle] pub unsafe extern "C" fn echo_<module>_<action>(...) -> EchoStatus`；禁止跨库传递 `String` / `Vec<T>` / `Result` / `Box<dyn Trait>` / `tokio` 句柄。
-2. **世代不透明句柄**：私钥、会话、数据库连接、传输会话一律 `EchoHandle(u64)`；在 FRB 层映射为 `RustOpaque`，Dart 侧不可解引用。
-3. **分配器对称释放**：返回变长字节用 `EchoOwnedBytes::from_vec(buf, echo_default_vec_free)`，释放前 volatile 清零。
-4. **Panic 零越界**：每个 `extern "C"` 函数体包裹 `echo_ffi_guard!`；Release 保留 `panic = "unwind"`。FRB API 函数返回 `anyhow::Result` / 自定义错误，由 FRB 转为 Dart 异常，禁止 Panic 越过 FRB 边界。
-5. **防劫持加载与符号隐藏**：绝对路径 `dlopen(RTLD_NOW | RTLD_LOCAL)` / `LoadLibraryExW(LOAD_LIBRARY_SEARCH_APPLICATION_DIR)`，加载前校验 BLAKE3 清单与 `echo_<module>_abi_version`；`libecho_storage` 零导出 `sqlite3_*`。
+2. **世代不透明句柄与零秘密桥接**：私钥、会话、数据库连接一律通过世代 `EchoHandle(u64)` 留在 Rust 侧；Flutter 经 `libecho_bridge` 的零代码生成字节接口调用，仅收发只读 JSON DTO 与解密媒体字节：
+   - `echo_bridge_abi_version` / `echo_bridge_init_bytes` / `echo_bridge_invoke_bytes`
+   - `echo_bridge_read_chunk_bytes` / `echo_bridge_alloc` / `echo_bridge_free_bytes`
+   - 兼容 C 字符串接口：`echo_bridge_init` / `echo_bridge_invoke` / `echo_bridge_read_chunk` / `echo_bridge_free_string`
+3. **分配器对称释放**：返回变长字节用 `EchoOwnedBytes::from_vec(buf, echo_default_vec_free)` 或 `echo_bridge_free_bytes`，释放前执行 volatile 清零与 `SeqCst` 编译器屏障。
+4. **Panic 零越界**：每个 `extern "C"` 函数体包裹 `echo_ffi_guard!` 或 `catch_unwind`；Release 保留 `panic = "unwind"`，绝不允许 Rust Panic 越过 FFI 边界。
+5. **防劫持加载与符号隐藏**：绝对路径 `dlopen(RTLD_NOW | RTLD_LOCAL)` / `LoadLibraryExW(LOAD_LIBRARY_SEARCH_APPLICATION_DIR)`，加载前校验 BLAKE3 清单与 `echo_<module>_abi_version`；`libecho_storage` 在 Linux（`version-script`）与 macOS/iOS（`exported_symbols_list`）均零导出 `sqlite3_*`。
 
 ---
 
@@ -199,19 +199,21 @@ flutter analyze
 flutter test
 flutter build linux --release
 
-# ---------- 服务端存储 ----------
+# ---------- 服务端存储与端到端消息 ----------
 cargo test -p echo-server --features store-sqlite
-docker compose -f deploy/compose.test.yml up -d      # MariaDB + Redis + 无持久化 Redis
 cargo test -p echo-server --features store-mariadb-redis
+cargo test -p echo-bridge --test e2e_server_messaging
 
-# ---------- 路由层 ----------
+# ---------- 路由层与混合拓扑 ----------
 cargo test -p echo-net route::
-sudo scripts/netsim/run_all.sh                       # netns 网络仿真 (CI 专用 runner)
+cargo test -p echo-core --test e2e_hybrid_topology
 ```
 
 ---
 
 ## 7. 工作包推进状态
+
+> `WP-0 ~ WP-11`（v2.1 基线）已全部交付；v2.2 加固与新功能工作包 **`WP-12 ~ WP-20`** 实时进度见 [PLAN_v2.2.md §5](./PLAN_v2.2.md#5-工作包执行进度追踪)。
 
 | 工作包 | 状态 | 模块 | 关键交付 |
 | :--- | :--- | :--- | :--- |

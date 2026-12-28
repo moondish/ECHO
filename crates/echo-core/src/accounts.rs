@@ -233,6 +233,14 @@ impl AccountSession {
 
         let plain: PlainChatMessage = serde_json::from_slice(&pt)
             .map_err(|e| CoreError::InvalidArg(format!("invalid decrypted payload: {e}")))?;
+        if plain.sender_uid != sender.account_id
+            || plain.sender_device_id != sender.device_id
+            || plain.conversation_id != conversation_id
+        {
+            return Err(CoreError::InvalidArg(
+                "decrypted Sesame message sender/conversation identity mismatch".into(),
+            ));
+        }
 
         self.vault.insert_message(StoredMessage {
             msg_id: plain.msg_id.clone(),

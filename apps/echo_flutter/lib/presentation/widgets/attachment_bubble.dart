@@ -37,7 +37,31 @@ class AttachmentBubble extends StatefulWidget {
 }
 
 class _AttachmentBubbleState extends State<AttachmentBubble> {
+  static const int _maxCachedImages = 48;
+  static final Map<String, Uint8List> _lruChunkCache = <String, Uint8List>{};
+
   Future<Uint8List>? _bytesFuture;
+
+  static Future<Uint8List> _loadCachedChunk(
+    EchoApi api,
+    String accountId,
+    String chunkRef,
+  ) async {
+    final key = '$accountId::$chunkRef';
+    final hit = _lruChunkCache.remove(key);
+    if (hit != null) {
+      _lruChunkCache[key] = hit;
+      return hit;
+    }
+    final bytes = await api.readDecryptedChunk(accountId, chunkRef);
+    if (bytes.isNotEmpty) {
+      _lruChunkCache[key] = bytes;
+      if (_lruChunkCache.length > _maxCachedImages) {
+        _lruChunkCache.remove(_lruChunkCache.keys.first);
+      }
+    }
+    return bytes;
+  }
 
   @override
   void initState() {
@@ -55,7 +79,8 @@ class _AttachmentBubbleState extends State<AttachmentBubble> {
 
   void _loadIfImage() {
     if (widget.message.isImageAttachment && widget.message.attachmentRef != null) {
-      _bytesFuture = widget.api.readDecryptedChunk(
+      _bytesFuture = _loadCachedChunk(
+        widget.api,
         widget.accountId,
         widget.message.attachmentRef!,
       );
@@ -160,6 +185,8 @@ class _AttachmentBubbleState extends State<AttachmentBubble> {
                 child: Image.memory(
                   data,
                   fit: BoxFit.cover,
+                  cacheWidth: widget.compact ? 480 : 680,
+                  gaplessPlayback: true,
                   errorBuilder: (_, _, _) => _buildFileCard(msg),
                 ),
               ),

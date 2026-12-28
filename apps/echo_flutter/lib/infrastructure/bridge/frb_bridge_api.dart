@@ -227,6 +227,8 @@ class RealEchoBridgeApi implements EchoApi {
 
   Future<SendPort>? _workerPortFuture;
   Isolate? _workerIsolate;
+  Future<SendPort>? _syncWorkerPortFuture;
+  Isolate? _syncWorkerIsolate;
   bool _disposed = false;
 
   final _routeStream = StreamController<RouteStatusView>.broadcast();
@@ -283,8 +285,49 @@ class RealEchoBridgeApi implements EchoApi {
     }
   }
 
-  Future<dynamic> _invoke(Map<String, dynamic> payload) async {
-    final sendPort = await _ensureWorker();
+  Future<SendPort> _ensureSyncWorker() {
+    if (_disposed) {
+      return Future<SendPort>.error(StateError('RealEchoBridgeApi has been disposed'));
+    }
+    return _syncWorkerPortFuture ??= _spawnSyncWorker();
+  }
+
+  Future<SendPort> _spawnSyncWorker() async {
+    // Ensure primary worker initializes the process-global Rust engine first.
+    await _ensureWorker();
+    final initPort = ReceivePort();
+    try {
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      final cwdPath = Directory.current.path;
+      _syncWorkerIsolate = await Isolate.spawn<List<Object?>>(
+        _bridgeWorkerMain,
+        <Object?>[
+          initPort.sendPort,
+          _bridgeLibraryPath,
+          _dataRootPath,
+          exeDir,
+          cwdPath,
+        ],
+        debugName: 'echo-bridge-sync-worker',
+      );
+      final response = await initPort.first as List<Object?>;
+      final ok = response[0]! as bool;
+      if (!ok) {
+        throw StateError((response[1] as String?) ?? 'Failed to initialize sync worker');
+      }
+      return response[1]! as SendPort;
+    } on Object {
+      _syncWorkerPortFuture = null;
+      _syncWorkerIsolate?.kill(priority: Isolate.immediate);
+      _syncWorkerIsolate = null;
+      rethrow;
+    } finally {
+      initPort.close();
+    }
+  }
+
+  Future<dynamic> _invoke(Map<String, dynamic> payload, {bool useSyncLane = false}) async {
+    final sendPort = useSyncLane ? await _ensureSyncWorker() : await _ensureWorker();
     final replyPort = ReceivePort();
     try {
       sendPort.send(<Object?>['invoke', replyPort.sendPort, jsonEncode(payload)]);
@@ -439,6 +482,8 @@ class RealEchoBridgeApi implements EchoApi {
         videoEnabled: m['video_enabled'] as bool? ?? false,
         state: m['state'] as String? ?? 'active',
         sasWords: (m['sas_words'] as List<dynamic>? ?? const []).cast<String>(),
+        sasWords6: (m['sas_words_6'] as List<dynamic>? ?? const []).cast<String>(),
+        keyEpoch: (m['key_epoch'] as num?)?.toInt() ?? 0,
         audioCodec: m['audio_codec'] as String? ?? 'opus',
         videoCodec: m['video_codec'] as String? ?? 'av1',
         startedAtMs: (m['started_at_ms'] as num?)?.toInt() ?? 0,
@@ -506,6 +551,7 @@ class RealEchoBridgeApi implements EchoApi {
     required String nodeHost,
     required String password,
     String? emailOtp,
+    String? inviteCode,
   }) async {
     final data = await _invoke({
       'op': 'register_account',
@@ -513,6 +559,7 @@ class RealEchoBridgeApi implements EchoApi {
       'node_host': nodeHost,
       'password': password,
       'email_otp': ?emailOtp,
+      if (inviteCode != null && inviteCode.trim().isNotEmpty) 'invite_code': inviteCode.trim(),
     }) as Map<String, dynamic>;
     return RegistrationResult(
       account: _parseAccount(data['account'] as Map<String, dynamic>),
@@ -805,11 +852,14 @@ class RealEchoBridgeApi implements EchoApi {
 
   @override
   Future<int> waitSyncMessages(String accountId, {int timeoutMs = 1200}) async {
-    final data = await _invoke({
-      'op': 'wait_sync_messages',
-      'account_id': accountId,
-      'timeout_ms': timeoutMs,
-    }) as Map<String, dynamic>;
+    final data = await _invoke(
+      {
+        'op': 'wait_sync_messages',
+        'account_id': accountId,
+        'timeout_ms': timeoutMs,
+      },
+      useSyncLane: true,
+    ) as Map<String, dynamic>;
     return (data['new_messages'] as num?)?.toInt() ?? 0;
   }
 
@@ -1119,16 +1169,134 @@ class RealEchoBridgeApi implements EchoApi {
   }
 
   @override
-  Future<String> invokeWasmModAction(String modId, String actionId) async {
+  Future<String> invokeWasmModAction(
+    String modId,
+    String actionId, {
+    String? accountId,
+    String? conversationId,
+    String? targetMsgId,
+  }) async {
     final data = await _invoke({
       'op': 'invoke_wasm_mod_action',
       'mod_id': modId,
       'action_id': actionId,
+      'account_id': ?accountId,
+      'conversation_id': ?conversationId,
+      'target_msg_id': ?targetMsgId,
     });
     if (data is Map<String, dynamic> && data['message'] is String) {
       return data['message'] as String;
     }
     return jsonEncode(data);
+  }
+
+  @override
+  Future<ActiveCallView> rotateCallKeyEpoch(String accountId, String callId) async {
+    final data = await _invoke({
+      'op': 'rotate_call_key_epoch',
+      'account_id': accountId,
+      'call_id': callId,
+    }) as Map<String, dynamic>;
+    return _parseCall(data);
+  }
+
+  @override
+  Future<MediaStreamGrantView> issueMediaStreamGrant(String accountId, String chunkRef) async {
+    final data = await _invoke({
+      'op': 'issue_media_stream_grant',
+      'account_id': accountId,
+      'chunk_ref': chunkRef,
+    }) as Map<String, dynamic>;
+    return MediaStreamGrantView(
+      url: data['url'] as String? ?? '',
+      tokenId: data['token_id'] as String? ?? '',
+    );
+  }
+
+  @override
+  Future<bool> revokeMediaStreamGrant(String tokenId) async {
+    final data = await _invoke({
+      'op': 'revoke_media_stream_grant',
+      'token_id': tokenId,
+    }) as Map<String, dynamic>;
+    return data['revoked'] as bool? ?? false;
+  }
+
+  @override
+  Future<QrPairingApprovalView> approveQrPairing(
+    String accountId,
+    String qrUri, {
+    String? newDeviceLabel,
+  }) async {
+    final data = await _invoke({
+      'op': 'approve_qr_pairing',
+      'account_id': accountId,
+      'qr_uri': qrUri,
+      'new_device_label': ?newDeviceLabel,
+    }) as Map<String, dynamic>;
+    return QrPairingApprovalView(
+      pairId: data['pair_id'] as String? ?? '',
+      newDeviceId: data['new_device_id'] as String? ?? '',
+      sasWords6: (data['sas_words_6'] as List<dynamic>? ?? const []).cast<String>(),
+    );
+  }
+
+  @override
+  Future<void> sendStrangerRequest(String accountId, String recipientUid, String introText) async {
+    await _invoke({
+      'op': 'send_stranger_request',
+      'account_id': accountId,
+      'recipient_uid': recipientUid,
+      'intro_text': introText,
+    });
+  }
+
+  @override
+  Future<List<StrangerRequestView>> listStrangerRequests(String accountId) async {
+    final data = await _invoke({
+      'op': 'list_stranger_requests',
+      'account_id': accountId,
+    }) as List<dynamic>;
+    return data.cast<Map<String, dynamic>>().map((m) {
+      final rawIntro = (m['encrypted_intro'] as List<dynamic>? ?? const []).cast<int>();
+      final preview = utf8.decode(rawIntro, allowMalformed: true);
+      return StrangerRequestView(
+        requestId: m['request_id'] as String? ?? '',
+        recipientUid: m['recipient_uid'] as String? ?? '',
+        senderUid: m['sender_uid'] as String? ?? '',
+        introPreview: preview,
+        createdAtMs: (m['created_at'] as num?)?.toInt() ?? 0,
+      );
+    }).toList();
+  }
+
+  @override
+  Future<void> decideStrangerRequest(
+    String accountId,
+    String requestId, {
+    required bool accept,
+  }) async {
+    await _invoke({
+      'op': 'decide_stranger_request',
+      'account_id': accountId,
+      'request_id': requestId,
+      'accept': accept,
+    });
+  }
+
+  @override
+  Future<NodeDescriptorView> fetchNodeDescriptor(String nodeHost) async {
+    final data = await _invoke({
+      'op': 'fetch_node_descriptor',
+      'node_host': nodeHost,
+    }) as Map<String, dynamic>;
+    return NodeDescriptorView(
+      nodeHost: data['node_host'] as String? ?? nodeHost,
+      protocolVersion: data['protocol_version'] as String? ?? '2.2',
+      federationEnabled: data['federation_enabled'] as bool? ?? false,
+      requireInviteCode: data['require_invite_code'] as bool? ?? false,
+      registrationPowBits: (data['registration_pow_bits'] as num?)?.toInt(),
+    );
   }
 
   @override
@@ -1142,8 +1310,16 @@ class RealEchoBridgeApi implements EchoApi {
         fut.then((port) => port.send(null)).catchError((_) {}),
       );
     }
+    final syncFut = _syncWorkerPortFuture;
+    if (syncFut != null) {
+      unawaited(
+        syncFut.then((port) => port.send(null)).catchError((_) {}),
+      );
+    }
     _workerIsolate?.kill(priority: Isolate.beforeNextEvent);
     _workerIsolate = null;
+    _syncWorkerIsolate?.kill(priority: Isolate.beforeNextEvent);
+    _syncWorkerIsolate = null;
     unawaited(_routeStream.close());
   }
 }

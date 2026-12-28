@@ -708,6 +708,8 @@ class ActiveCallView {
     required this.videoEnabled,
     required this.state,
     required this.sasWords,
+    this.sasWords6 = const [],
+    this.keyEpoch = 0,
     required this.audioCodec,
     required this.videoCodec,
     required this.startedAtMs,
@@ -720,10 +722,71 @@ class ActiveCallView {
   final bool videoEnabled;
   final String state;
   final List<String> sasWords;
+  final List<String> sasWords6;
+  final int keyEpoch;
   final String audioCodec;
   final String videoCodec;
   final int startedAtMs;
   final int sframeFramesVerified;
+}
+
+/// Loopback HTTP Range media stream grant (`WP-19`).
+@immutable
+class MediaStreamGrantView {
+  const MediaStreamGrantView({required this.url, required this.tokenId});
+
+  final String url;
+  final String tokenId;
+}
+
+/// Result of approving a new device's QR pairing offer on an existing device (`WP-18`).
+@immutable
+class QrPairingApprovalView {
+  const QrPairingApprovalView({
+    required this.pairId,
+    required this.newDeviceId,
+    required this.sasWords6,
+  });
+
+  final String pairId;
+  final String newDeviceId;
+  final List<String> sasWords6;
+}
+
+/// Pending stranger contact request from `StrangerRequestBox` (`WP-15`).
+@immutable
+class StrangerRequestView {
+  const StrangerRequestView({
+    required this.requestId,
+    required this.recipientUid,
+    required this.senderUid,
+    required this.introPreview,
+    required this.createdAtMs,
+  });
+
+  final String requestId;
+  final String recipientUid;
+  final String senderUid;
+  final String introPreview;
+  final int createdAtMs;
+}
+
+/// Public `.well-known/echo-node` discovery descriptor (`WP-17`).
+@immutable
+class NodeDescriptorView {
+  const NodeDescriptorView({
+    required this.nodeHost,
+    required this.protocolVersion,
+    required this.federationEnabled,
+    required this.requireInviteCode,
+    this.registrationPowBits,
+  });
+
+  final String nodeHost;
+  final String protocolVersion;
+  final bool federationEnabled;
+  final bool requireInviteCode;
+  final int? registrationPowBits;
 }
 
 /// Installed WASM mod sandbox descriptor (`echo-wasm-host`).

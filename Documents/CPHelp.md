@@ -177,7 +177,7 @@ sequenceDiagram
 | `DeviceRevocation` | C→S | `AccountRootKey` 签名的吊销证书 | `device_revocations` 冷库 + 跨实例广播 |
 
 ### 3.2 规则摘要
-- **全局联邦账号 ID**：`uid@node_host`。
+- **全局通用账号 ID**：`uid@node_host`。
 - **三级密钥**：`AccountRootKey` → `VaultMasterKey`（密码 + 24 词助记词经 `Argon2id(m=64MiB, t=3, p=4)` + CSPRNG Salt 派生）→ `DeviceKeyBundle`（每设备 `UUIDv7` + PreKey 池）。
 - **零知识登录（OPAQUE, RFC 9807）**：口令永不离开本地，服务端只存 OPAQUE 记录。
 - **扫码接入**：临时混合公钥二维码 → P2P 加密通道 + 4 位 SAS 码核对 → 签发 `DeviceCertificate` → 加密流式直传历史。
@@ -392,3 +392,103 @@ flowchart LR
    - **服务端内容寻址幂等**：`envelope_id = BLAKE3("ECHO-v2-ENV" || queue_id || outer_ciphertext)`，`(queue_id, envelope_id)` 唯一索引（SQLite 与 MariaDB 两档均建立），`MailboxBatchAck` 后销毁。
    - **棘轮单次密钥即用即焚**：解密后立即 `Zeroize` 并在滑动位图标记已消费，重放旧密文 `O(1)` 拒收。
    - **客户端跨路径逻辑 ID + 墓碑**：内层 `UUIDv7 msg_id` 绑定 AAD，SQLCipher `UNIQUE(conversation_id, sender_uid, sender_device_id, msg_id)` + `seen_msg_tombstones`。v2.1 中同一消息可能经直连、多跳、树、信箱多路到达，均由此层合并。
+
+---
+
+## 8. `echo-server` 节点 RPC 线协议规范（v2.2 硬化）
+
+客户端与归属节点 / 联邦对端节点之间通过 `EchoFrameV2` 承载 JSON 编码的 `NodeRpcRequest` / `NodeRpcResponse`：
+- **传输层**：支持 **QUIC + TLS 1.3**（ALPN 固定为 `echo-v2`，`bind_node_quic_server_with_state`）与 TCP 回退；服务端对单连接施加 `35 s` 读写超时与 `4096` 全局并发连接信号量，并将同步存储 RPC 卸载至 `spawn_blocking`。
+- **帧流类型自动切换**：当 JSON 载荷 `> 64 KiB`（`MAX_CONTROL_FRAME_BYTES`）时自动切换为 `StreamType::FileChunk`（上限 `1 MiB`），启用 Zstd 压缩（解码端强制 `window_log_max = 21` 即 `2 MiB` 上限防解压炸弹）。
+
+### 8.1 RPC 方法与鉴权矩阵
+
+| RPC 方法 | 是否需要 `session_token` | 限流与安全约束 |
+| :--- | :--- | :--- |
+| `Ping` | 否 | 链路测活与 RTT 测量 |
+| `RendezvousPost` / `RendezvousTake` | 否 | `30 req / 60 s / pair_token`，单槽位 TTL `120 s`，全局上限 `8192` 槽位 |
+| `RequestPowChallenge` | 否 | `60 req / 60 s / uid`，单次挑战写入 `HotStore`（`pow:` 前缀，无持久化） |
+| `AccountBootstrap` | 否（绑定初始 `token_hash`） | `20 req / 60 s / uid`，校验注册 PoW、证书与公钥大小、同节点用户名严格区分大小写唯一性 |
+| `VerifyLoginPow` | 否（可选轮换 `token_hash`） | `30 req / 60 s / uid`，校验登录 PoW 与严格大小写账号存在性，按 `device_id` 归属校验后刷新会话令牌 |
+| `FetchAccount` | 否 | 仅返回公开身份与活跃设备列表，**强制脱敏 `opaque_record = None`** |
+| `FetchComponentPreKeys` | 否 | `120 req / 60 s / device_id`，单次最多 `32` 个 `alg_id`，一次性密钥原子弹栈 |
+| `MailboxDeliver` | 否（需 `capability_token`） | `600 req / 60 s / queue_id`，单队列容量上限 `20,000` 条信封，默认 TTL 7 天 |
+| `MailboxAuthorize` | **必须** | 校验 `session_token` 所属账号拥有目标 `queue_id`，单队列能力令牌上限 `128` 个 |
+| `MailboxFetch` / `MailboxWait` / `MailboxBatchAck` | **必须** | 严格校验 `session_token` 队列归属；`MailboxWait` 使用按队列隔离的 `tokio::sync::Notify`（超时 `200..=25000 ms`）实现亚毫秒实时推送；拉取过滤已过期信封 |
+| `RevokeDevice` | **必须** | 仅允许同账号活跃设备吊销本账号设备；冷库先提交，再写定向 `revoked_dev:{id}` 缓存并广播 Pub/Sub |
+| `VerifySessionToken` | 内部 / 管理 | 服务端强制执行时钟下限 `effective_now = now_ms.max(current_unix_ms())`，防止时间倒流绕过过期 |
+
+### 8.2 会话令牌与信箱标识派生
+
+```text
+session_token_hash = BLAKE3("ECHO-v2.1-SESSION-TOKEN" || raw_session_token[32])
+mailbox_queue_id   = BLAKE3("ECHO-v2.1-MAILBOX-Q|" || uid)
+delivery_cap_token = BLAKE3("ECHO-v2.1-DELIV-CAP|" || uid || "|" || root_pubkey)
+```
+
+服务端**只存储 `session_token_hash`**，永不落盘明文 `raw_session_token`；后台每 `60 s` 自动清扫过期的信箱信封与过期会话令牌。
+
+---
+
+## 9. BLAKE3 工作量证明（PoW）线协议
+
+用于注册（`Register`）与登录（`Login`）的防滥用保护，服主可在 `echo-server.toml` `[auth]` 或 CLI 独立配置开关（`off` / `auto` / `always`）与难度（`0..=32 bit`，默认 `18 bit`）。
+
+### 9.1 摘要计算公式
+
+```text
+digest = BLAKE3(
+    "ECHO-v2.1-POW-V1|"
+    || action_tag          // "register" 或 "login"
+    || "|" || uid          // 严格区分大小写的完整联邦 UID
+    || "|" || challenge_id // 16 字节服务端随机挑战 ID
+    || "|" || seed         // 32 字节服务端随机种子
+    || "|" || nonce_be64   // 8 字节大端无符号整数
+)
+```
+
+判定条件：`leading_zero_bits(digest) >= challenge.difficulty_bits`。
+
+### 9.2 状态机与防 DoS 约束
+- 挑战为**单次消费**（有效期 120 秒），校验通过即从 `HotStore` 立即删除，重放旧解必然失败。
+- `auto` 模式下按连续失败次数实施梯度加难（`+2 / +4 / +6 bit`，受 `32 bit` 硬上限约束）。
+- 客户端强制实施 `CLIENT_MAX_POW_BITS = 28` 保护上限，拒绝恶意节点下发超高难度导致客户端 CPU DoS。
+
+---
+
+## 10. 端到端密封信封与密钥池封装格式（v2.2）
+
+### 10.1 外层密封信封（`ECE2`，兼容 `ECE1`）
+
+```text
+Magic:           "ECE2" (4 B; 历史版本为 "ECE1")
+policy:          kem_algs[] | sig_algs[] | aead_algs[] | kdf_algs[]  (各 1B 计数 + u32 BE 列表)
+kem_ciphertexts: count(u8) + [ alg_id(u32 BE) || len(u32 BE) || ct_bytes ]*
+aad_nonce:       16 字节 CSPRNG 随机数
+aead_ciphertext: len(u32 BE) || cascaded_aead_seal(policy, msg_key, outer_aad, inner_bytes)
+```
+
+- `ECE2` 的 `outer_aad` 同时绑定 `recipient_uid`、`BLAKE3(aad_nonce)` 以及完整的四维策略数组，防止中间人篡改外层策略头。
+
+### 10.2 内层消息载荷（`ECI4`，兼容 `ECI1` ~ `ECI3`）
+
+`ECI4` 在原有字段（`msg_id`、`sender_uid`、`sender_name`、`recipient_uid`、`is_group`、`sent_at_ms`、`body`、公钥与多签、TTL、回复引用、内联附件、`ext_json`）基础上，使用域分离标签 **`ECHO-v2.2-MSG-SIG-V4`** 对**全部字段及附件的 BLAKE3 摘要与 `ext_json`** 进行全票 `m-of-m` 签名：
+- 接收端在验签前必须通过发送者归属节点的 `FetchAccount` + `FetchComponentPreKeys` 验证 `sender_sig_pks` 确属声称的 `sender_uid`（结果按 `sender_uid` 缓存），彻底杜绝自生成密钥伪造发件人攻击。
+- 收到 `edit` / `recall` 控制帧时，接收端按索引校验本地原消息 `orig.sender_uid == inner.sender_uid` 且非 `"system"`；收到入站会话包时校验不得相对本地已协商策略降级；群聊消息与 `group_commit` 必须来自当前群成员。
+
+### 10.3 密钥池持久化封装（`EKP2`）
+
+`ComponentKeyPool::seal_to_bytes` 采用 **`EKP2` 格式**：`b"EKP2" || csprng_salt[32] || aead_seal(HKDF(vault_key, salt), AAD, serialized_pool)`。每次重新封装均使用独立 32 字节随机盐派生一次性包装密钥，根除固定 `(key, nonce)` 复用风险；解封兼容旧版 v2.1 密文。
+
+---
+
+## 11. v2.2 底层协议加固增量规范
+
+1. **文件分片 Merkle 树域分离（防 CVE-2012-2459 延展性）**：
+   - 叶子节点哈希：`BLAKE3(0x00 || chunk_index_be32 || chunk_plaintext)`；
+   - 内部节点哈希：`BLAKE3(0x01 || left_hash || right_hash)`；
+   - 当某层节点数为奇数时，**直接将末位节点提升至上一层**，禁止复制末位节点凑对；
+   - 每个分片的加密密钥与 AEAD AAD 均绑定完整 `merkle_root`，接收端校验重组大小严格等于 `manifest.total_size` 且 `≤ 256 MiB`。
+2. **洋葱多跳帧头防密钥流复用（`echo-net/src/route/mesh.rs`）**：
+   - 每层洋葱密文的 32 字节头定义为 `packet_nonce[16] || keyed_blake3_tag_128[16]`；
+   - 流密钥流与 MAC 子密钥均由 `(hop_key, circuit_id, packet_nonce)` 派生，每包独立 128-bit CSPRNG `packet_nonce` 保证密钥流永不复用，且保持 `(layer.len() - 32) % 256 == 0` 固定块对齐。

@@ -81,11 +81,99 @@ impl std::fmt::Debug for OpaqueClientState {
     }
 }
 
-/// Ephemeral server login state held in memory between `server_challenge` and `server_verify`.
+/// Minimum Argon2id memory accepted from server challenges (4 MiB).
+const OPAQUE_MIN_M_COST_KIB: u32 = 4 * 1024;
+/// Maximum Argon2id memory accepted from server challenges (512 MiB, anti-OOM DoS).
+const OPAQUE_MAX_M_COST_KIB: u32 = 512 * 1024;
+const OPAQUE_MIN_T_COST: u32 = 1;
+const OPAQUE_MAX_T_COST: u32 = 10;
+const OPAQUE_MIN_P_COST: u32 = 1;
+const OPAQUE_MAX_P_COST: u32 = 8;
+
+fn validate_opaque_argon2_params(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Result<(), CryptoError> {
+    if !(OPAQUE_MIN_M_COST_KIB..=OPAQUE_MAX_M_COST_KIB).contains(&m_cost_kib)
+        || !(OPAQUE_MIN_T_COST..=OPAQUE_MAX_T_COST).contains(&t_cost)
+        || !(OPAQUE_MIN_P_COST..=OPAQUE_MAX_P_COST).contains(&p_cost)
+    {
+        return Err(CryptoError::InvalidArg(format!(
+            "OPAQUE Argon2id params out of safe bounds: m={m_cost_kib}, t={t_cost}, p={p_cost}"
+        )));
+    }
+    Ok(())
+}
+
+/// Ephemeral server login state held in memory or sealed inside `HotStore` between
+/// `server_challenge` and `server_verify`.
 pub struct OpaqueServerState {
     account_id: String,
     expected_client_mac: SecretBytes32,
     session_key: SecretBytes32,
+    /// `true` when generated for an unknown account (blinded anti-enumeration challenge).
+    is_fake: bool,
+}
+
+impl OpaqueServerState {
+    /// Returns the account identifier bound to this ephemeral login state.
+    #[inline]
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    /// Seals this ephemeral login state under a server-only 32-byte key for `HotStore` storage.
+    pub fn seal_for_hot_store(&self, server_key: &SecretBytes32) -> Result<Vec<u8>, CryptoError> {
+        #[derive(Serialize)]
+        struct Plain<'a> {
+            account_id: &'a str,
+            expected_client_mac: [u8; 32],
+            session_key: [u8; 32],
+            is_fake: bool,
+        }
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&Plain {
+                account_id: &self.account_id,
+                expected_client_mac: *self.expected_client_mac.as_bytes(),
+                session_key: *self.session_key.as_bytes(),
+                is_fake: self.is_fake,
+            })
+            .map_err(|e| CryptoError::InvalidArg(format!("serialize opaque state failed: {e}")))?,
+        );
+        crate::aead::aead_seal(
+            crate::policy::AeadMode::XChaCha20Poly1305,
+            KdfMode::HkdfBlake3,
+            server_key,
+            b"ECHO-v2.2-OPAQUE-KE-STATE",
+            &raw,
+        )
+    }
+
+    /// Unseals an ephemeral login state retrieved from `HotStore`.
+    pub fn open_from_hot_store(
+        server_key: &SecretBytes32,
+        sealed: &[u8],
+    ) -> Result<Self, CryptoError> {
+        #[derive(Deserialize)]
+        struct Plain {
+            account_id: String,
+            expected_client_mac: [u8; 32],
+            session_key: [u8; 32],
+            is_fake: bool,
+        }
+        let pt = Zeroizing::new(crate::aead::aead_open(
+            crate::policy::AeadMode::XChaCha20Poly1305,
+            KdfMode::HkdfBlake3,
+            server_key,
+            b"ECHO-v2.2-OPAQUE-KE-STATE",
+            sealed,
+        )?);
+        let p: Plain = serde_json::from_slice(&pt)
+            .map_err(|e| CryptoError::VerifyFailed(format!("decode opaque state failed: {e}")))?;
+        Ok(Self {
+            account_id: p.account_id,
+            expected_client_mac: SecretBytes32(p.expected_client_mac),
+            session_key: SecretBytes32(p.session_key),
+            is_fake: p.is_fake,
+        })
+    }
 }
 
 impl std::fmt::Debug for OpaqueServerState {
@@ -175,16 +263,20 @@ pub fn opaque_server_challenge(
     let mut server_nonce = [0u8; 32];
     csprng_fill(&mut server_nonce)?;
 
-    let dh_eph = Zeroizing::new(
-        server_eph_sk
-            .diffie_hellman(&X25519Public::from(start.client_eph_pk))
-            .to_bytes(),
-    );
-    let dh_auth = Zeroizing::new(
-        server_eph_sk
-            .diffie_hellman(&X25519Public::from(record.client_auth_pk))
-            .to_bytes(),
-    );
+    let dh_eph_ss = server_eph_sk.diffie_hellman(&X25519Public::from(start.client_eph_pk));
+    if !dh_eph_ss.was_contributory() {
+        return Err(CryptoError::VerifyFailed(
+            "non-contributory OPAQUE client ephemeral public key".into(),
+        ));
+    }
+    let dh_eph = Zeroizing::new(dh_eph_ss.to_bytes());
+    let dh_auth_ss = server_eph_sk.diffie_hellman(&X25519Public::from(record.client_auth_pk));
+    if !dh_auth_ss.was_contributory() {
+        return Err(CryptoError::VerifyFailed(
+            "non-contributory OPAQUE stored client auth public key".into(),
+        ));
+    }
+    let dh_auth = Zeroizing::new(dh_auth_ss.to_bytes());
 
     let (expected_client_mac, session_key) = derive_login_keys(
         &start.account_id,
@@ -207,8 +299,52 @@ pub fn opaque_server_challenge(
         account_id: start.account_id.clone(),
         expected_client_mac,
         session_key,
+        is_fake: false,
     };
     Ok((state, challenge))
+}
+
+/// Step 2b (Server, anti-enumeration): produces an indistinguishable fake challenge for unknown
+/// accounts with deterministic per-account salt derived from `server_blind_secret`, ensuring
+/// `opaque_server_verify` always fails in constant time without leaking account existence.
+pub fn opaque_server_fake_challenge(
+    server_blind_secret: &SecretBytes32,
+    start: &OpaqueLoginStart,
+) -> Result<(OpaqueServerState, OpaqueLoginChallenge), CryptoError> {
+    let mut salt_h = blake3::Hasher::new_keyed(server_blind_secret.as_bytes());
+    salt_h.update(b"ECHO-v2.2-OPAQUE-FAKE-SALT");
+    salt_h.update(start.account_id.as_bytes());
+    let salt = *salt_h.finalize().as_bytes();
+
+    let mut seed = Zeroizing::new([0u8; 32]);
+    csprng_fill(&mut *seed)?;
+    let server_eph_sk = X25519Secret::from(*seed);
+    let server_eph_pk = X25519Public::from(&server_eph_sk).to_bytes();
+
+    let mut server_nonce = [0u8; 32];
+    csprng_fill(&mut server_nonce)?;
+
+    let mut fake_mac = [0u8; 32];
+    csprng_fill(&mut fake_mac)?;
+    let mut fake_sk = [0u8; 32];
+    csprng_fill(&mut fake_sk)?;
+
+    Ok((
+        OpaqueServerState {
+            account_id: start.account_id.clone(),
+            expected_client_mac: SecretBytes32(fake_mac),
+            session_key: SecretBytes32(fake_sk),
+            is_fake: true,
+        },
+        OpaqueLoginChallenge {
+            salt,
+            m_cost_kib: 64 * 1024,
+            t_cost: 3,
+            p_cost: 4,
+            server_eph_pk,
+            server_nonce,
+        },
+    ))
 }
 
 /// Step 3 (Client): derives the shared proof and session key locally without sending password.
@@ -217,6 +353,7 @@ pub fn opaque_client_finish(
     password: &[u8],
     challenge: &OpaqueLoginChallenge,
 ) -> Result<(OpaqueLoginFinish, SecretBytes32), CryptoError> {
+    validate_opaque_argon2_params(challenge.m_cost_kib, challenge.t_cost, challenge.p_cost)?;
     let auth_sk = derive_client_auth_scalar(
         &state.account_id,
         password,
@@ -226,8 +363,15 @@ pub fn opaque_client_finish(
         challenge.p_cost,
     )?;
     let server_pk = X25519Public::from(challenge.server_eph_pk);
-    let dh_eph = Zeroizing::new(state.client_eph_sk.diffie_hellman(&server_pk).to_bytes());
-    let dh_auth = Zeroizing::new(auth_sk.diffie_hellman(&server_pk).to_bytes());
+    let dh_eph_ss = state.client_eph_sk.diffie_hellman(&server_pk);
+    let dh_auth_ss = auth_sk.diffie_hellman(&server_pk);
+    if !dh_eph_ss.was_contributory() || !dh_auth_ss.was_contributory() {
+        return Err(CryptoError::VerifyFailed(
+            "non-contributory OPAQUE server ephemeral public key".into(),
+        ));
+    }
+    let dh_eph = Zeroizing::new(dh_eph_ss.to_bytes());
+    let dh_auth = Zeroizing::new(dh_auth_ss.to_bytes());
 
     let (client_mac, session_key) = derive_login_keys(
         &state.account_id,
@@ -255,7 +399,7 @@ pub fn opaque_server_verify(
         .expected_client_mac
         .as_bytes()
         .ct_eq(&finish.client_mac);
-    if !bool::from(eq) {
+    if state.is_fake || !bool::from(eq) {
         return Err(CryptoError::VerifyFailed(
             "OPAQUE client authentication MAC mismatch".into(),
         ));

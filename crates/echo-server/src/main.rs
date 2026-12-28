@@ -8,14 +8,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use echo_server::auth::ServerError;
-use echo_server::server::{bind_node_server_with_state, NodeServerState};
+use echo_server::server::{
+    bind_node_quic_server_with_state, bind_node_server_with_state, NodeServerState,
+};
 use echo_server::store::mariadb::{MariaDbConfig, MariaDbStore};
 use echo_server::store::memory_hot::MemoryHotStore;
 use echo_server::store::migrate::{migrate_store, migrate_store_incremental};
-use echo_server::store::redis_hot::{RedisClusterBus, RedisHotStore};
+#[cfg(feature = "store-mariadb-redis")]
+use echo_server::store::mysql_live::LiveMySqlStore;
+#[cfg(feature = "store-mariadb-redis")]
+use echo_server::store::redis_live::LiveRedisHotStore;
 use echo_server::store::sqlite::SqliteStore;
 use echo_server::store::{
-    validate_pow_mode_str, HotStore, ServerStore, StoreBackend, StoreConfig,
+    encode_hex, hash_invite_code, validate_pow_mode_str, HotStore, ServerStore, StoreBackend,
+    StoreConfig,
 };
 use tracing::{error, info};
 
@@ -38,8 +44,19 @@ async fn main() {
         return;
     }
 
+    if args.get(1).map(String::as_str) == Some("invite") {
+        if let Err(e) = handle_invite_cli(&args[2..]) {
+            error!("invite command failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let public_rendezvous = args.iter().any(|arg| arg == "--public-rendezvous");
     let bind_str = flag_value(&args, "--bind").unwrap_or("127.0.0.1:7443");
+    let quic_bind_str = flag_value(&args, "--quic-bind");
+    let quic_cert_path = flag_value(&args, "--quic-cert");
+    let quic_key_path = flag_value(&args, "--quic-key");
     let config_path = flag_value(&args, "--config");
     let db_override = flag_value(&args, "--db");
     let reg_pow_override = flag_value(&args, "--registration-pow");
@@ -73,13 +90,79 @@ async fn main() {
         }
     };
 
+    let mut quic_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut _quic_endpoint: Option<quinn::Endpoint> = None;
+    if let Some(qb) = quic_bind_str {
+        match (qb.parse::<SocketAddr>(), quic_cert_path, quic_key_path) {
+            (Ok(qaddr), Some(cert_p), Some(key_p)) => {
+                match (std::fs::read(cert_p), std::fs::read(key_p)) {
+                    (Ok(cert_bytes), Ok(key_bytes)) => {
+                        let cert_der = rustls::pki_types::CertificateDer::from(cert_bytes);
+                        match rustls::pki_types::PrivateKeyDer::try_from(key_bytes) {
+                            Ok(key_der) => {
+                                match bind_node_quic_server_with_state(
+                                    qaddr,
+                                    cert_der,
+                                    key_der,
+                                    Arc::clone(&state),
+                                )
+                                .await
+                                {
+                                    Ok((qbound, qep, qh)) => {
+                                        info!("ECHO v2.2 QUIC TLS 1.3 listener active on {qbound}");
+                                        _quic_endpoint = Some(qep);
+                                        quic_handle = Some(qh);
+                                    }
+                                    Err(e) => error!("failed to start QUIC listener: {e}"),
+                                }
+                            }
+                            Err(e) => error!("invalid --quic-key DER: {e}"),
+                        }
+                    }
+                    _ => error!("failed to read --quic-cert or --quic-key file"),
+                }
+            }
+            _ => {
+                error!("--quic-bind requires valid SocketAddr plus --quic-cert and --quic-key DER paths");
+            }
+        }
+    }
+
     match bind_node_server_with_state(addr, state).await {
         Ok((bound, handle)) => {
-            info!("ECHO v2.1 node active on {bound}; press Ctrl+C to gracefully stop");
+            info!("ECHO v2.2 node active on {bound}; press Ctrl+C to gracefully stop");
             let _ = tokio::signal::ctrl_c().await;
             handle.abort();
+            if let Some(qh) = quic_handle {
+                qh.abort();
+            }
         }
         Err(e) => error!("failed to start echo-server: {e}"),
+    }
+}
+
+fn handle_invite_cli(args: &[String]) -> Result<(), ServerError> {
+    match args.first().map(String::as_str) {
+        Some("create") => {
+            let label = flag_value(args, "--label").unwrap_or("operator-invite");
+            let max_uses: u32 = flag_value(args, "--max-uses")
+                .map(|v| {
+                    v.parse::<u32>().map_err(|_| {
+                        ServerError::InvalidRequest(format!("invalid --max-uses '{v}'"))
+                    })
+                })
+                .transpose()?
+                .unwrap_or(1)
+                .max(1);
+            let st = NodeServerState::new(false)?;
+            let raw = st.create_invite_code(label, max_uses, None)?;
+            let digest = encode_hex(&hash_invite_code(&raw));
+            println!("invite_code={raw}\ncode_hash={digest}\nlabel={label}\nmax_uses={max_uses}");
+            Ok(())
+        }
+        _ => Err(ServerError::InvalidRequest(
+            "usage: echo-server invite create [--label <label>] [--max-uses <n>]".into(),
+        )),
     }
 }
 
@@ -157,19 +240,41 @@ fn build_server_state(
             };
             let hot: Arc<dyn HotStore> = Arc::new(MemoryHotStore::new());
             hot.assert_ephemeral_non_persistent()?;
-            Ok(NodeServerState::with_stores_and_auth(
-                false, store, hot, cfg.auth,
+            Ok(NodeServerState::with_full_config(
+                false,
+                store,
+                hot,
+                cfg.auth,
+                cfg.federation,
             ))
         }
         StoreBackend::MariadbRedis => {
-            let mdb_cfg = MariaDbConfig::new(cfg.mariadb.clone())?;
-            let store: Arc<dyn ServerStore> = Arc::new(MariaDbStore::connect(mdb_cfg)?);
-            let bus = Arc::new(RedisClusterBus::default());
-            let hot: Arc<dyn HotStore> = Arc::new(RedisHotStore::connect(cfg.redis.clone(), bus)?);
-            hot.assert_ephemeral_non_persistent()?;
-            Ok(NodeServerState::with_stores_and_auth(
-                false, store, hot, cfg.auth,
-            ))
+            #[cfg(feature = "store-mariadb-redis")]
+            {
+                let mdb_cfg = MariaDbConfig::new(cfg.mariadb.clone())?;
+                let store: Arc<dyn ServerStore> = if cfg.mariadb.url.starts_with("mariadb+file://")
+                {
+                    Arc::new(MariaDbStore::connect(mdb_cfg)?)
+                } else {
+                    Arc::new(LiveMySqlStore::connect(mdb_cfg)?)
+                };
+                let hot: Arc<dyn HotStore> = Arc::new(LiveRedisHotStore::connect(cfg.redis.clone())?);
+                hot.assert_ephemeral_non_persistent()?;
+                Ok(NodeServerState::with_full_config(
+                    false,
+                    store,
+                    hot,
+                    cfg.auth,
+                    cfg.federation,
+                ))
+            }
+            #[cfg(not(feature = "store-mariadb-redis"))]
+            {
+                Err(ServerError::InvalidRequest(
+                    "backend 'mariadb_redis' requires building echo-server with `--features store-sqlite,store-mariadb-redis`"
+                        .into(),
+                ))
+            }
         }
     }
 }
@@ -245,16 +350,30 @@ fn handle_store_cli(args: &[String]) -> Result<(), ServerError> {
 }
 
 fn open_store_target(spec: &str) -> Result<Box<dyn ServerStore>, ServerError> {
-    if spec.starts_with("mysql://")
-        || spec.starts_with("mariadb://")
-        || spec.starts_with("mariadb+file://")
-    {
+    if spec.starts_with("mariadb+file://") {
         let cfg = MariaDbConfig::new(echo_server::store::MariaDbStoreConfig {
             url: spec.to_owned(),
             max_connections: 64,
             read_replica_urls: Vec::new(),
         })?;
         Ok(Box::new(MariaDbStore::connect(cfg)?))
+    } else if spec.starts_with("mysql://") || spec.starts_with("mariadb://") {
+        #[cfg(feature = "store-mariadb-redis")]
+        {
+            let cfg = MariaDbConfig::new(echo_server::store::MariaDbStoreConfig {
+                url: spec.to_owned(),
+                max_connections: 64,
+                read_replica_urls: Vec::new(),
+            })?;
+            Ok(Box::new(LiveMySqlStore::connect(cfg)?))
+        }
+        #[cfg(not(feature = "store-mariadb-redis"))]
+        {
+            Err(ServerError::InvalidRequest(
+                "live mysql:// / mariadb:// migration target requires `--features store-sqlite,store-mariadb-redis`"
+                    .into(),
+            ))
+        }
     } else if spec.ends_with(".json") {
         Ok(Box::new(MariaDbStore::open_file_backed(Path::new(spec))?))
     } else {

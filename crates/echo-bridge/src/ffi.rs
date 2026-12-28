@@ -81,6 +81,48 @@ pub unsafe extern "C" fn echo_bridge_init(data_root_utf8: *const c_char) -> Echo
     })
 }
 
+#[derive(serde::Deserialize)]
+struct WaitSyncProbe {
+    op: String,
+    #[serde(default)]
+    account_id: String,
+    #[serde(default)]
+    timeout_ms: u64,
+}
+
+fn invoke_engine_json(
+    engine_lock: &Mutex<ProductionEngine>,
+    req_str: &str,
+) -> Result<String, BridgeError> {
+    // Fast-path: execute `wait_sync_messages` network long-poll WITHOUT holding `engine_lock`
+    // so interactive UI requests (`send_text`, `list_messages`, `read_chunk`) never stall (`WP-13A`).
+    if req_str.contains("wait_sync_messages") {
+        if let Ok(probe) = serde_json::from_str::<WaitSyncProbe>(req_str) {
+            if probe.op == "wait_sync_messages" && !probe.account_id.is_empty() {
+                let ticket = {
+                    let mut engine = engine_lock
+                        .lock()
+                        .map_err(|_| BridgeError::Internal("engine lock poisoned".into()))?;
+                    engine.prepare_wait_sync(&probe.account_id, probe.timeout_ms)?
+                };
+                let rpc_resp = ProductionEngine::execute_wait_sync_rpc(&ticket);
+                let new_messages = {
+                    let mut engine = engine_lock
+                        .lock()
+                        .map_err(|_| BridgeError::Internal("engine lock poisoned".into()))?;
+                    engine.complete_wait_sync(ticket, rpc_resp)?
+                };
+                return Ok(serde_json::json!({ "new_messages": new_messages }).to_string());
+            }
+        }
+    }
+
+    let mut engine = engine_lock
+        .lock()
+        .map_err(|_| BridgeError::Internal("engine lock poisoned".into()))?;
+    engine.handle_json(req_str)
+}
+
 /// Dispatches a JSON-encoded [`crate::production::BridgeRequest`] and writes a NUL-terminated
 /// JSON envelope `{"ok": true, "data": ...}` or `{"ok": false, "error": "..."}` into
 /// `*out_resp_json`. Caller MUST release `*out_resp_json` via [`echo_bridge_free_string`].
@@ -113,12 +155,7 @@ pub unsafe extern "C" fn echo_bridge_invoke(
             return EchoStatus::ErrInvalidArg;
         };
 
-        let Ok(mut engine) = engine_lock.lock() else {
-            write_json_out(out_resp_json, r#"{"ok":false,"error":"engine lock poisoned"}"#);
-            return EchoStatus::ErrInternalPanic;
-        };
-
-        match engine.handle_json(req_str) {
+        match invoke_engine_json(engine_lock, req_str) {
             Ok(data_json) => {
                 let data_z = Zeroizing::new(data_json);
                 let wrapped = Zeroizing::new(format!(r#"{{"ok":true,"data":{}}}"#, *data_z));
@@ -300,10 +337,7 @@ pub unsafe extern "C" fn echo_bridge_invoke_bytes(req_ptr: *const u8, req_len: u
         let Ok(req_str) = core::str::from_utf8(slice) else {
             return Zeroizing::new(r#"{"ok":false,"error":"invalid UTF-8 request"}"#.to_owned());
         };
-        let Ok(mut engine) = engine_lock.lock() else {
-            return Zeroizing::new(r#"{"ok":false,"error":"engine lock poisoned"}"#.to_owned());
-        };
-        match engine.handle_json(req_str) {
+        match invoke_engine_json(engine_lock, req_str) {
             Ok(data_json) => {
                 let data_z = Zeroizing::new(data_json);
                 Zeroizing::new(format!(r#"{{"ok":true,"data":{}}}"#, *data_z))

@@ -1,4 +1,4 @@
-name: ECHO v2.1 Release
+name: ECHO v2.2 Release
 
 on:
   push:
@@ -20,11 +20,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            server_artifact: echo-v2.1-linux-x86_64
-            client_artifact: echo-client-v2.1-linux-x86_64
+            server_artifact: echo-v2.2-linux-x86_64
+            client_artifact: echo-client-v2.2-linux-x86_64
           - os: windows-latest
-            server_artifact: echo-v2.1-windows-x86_64
-            client_artifact: echo-client-v2.1-windows-x86_64
+            server_artifact: echo-v2.2-windows-x86_64
+            client_artifact: echo-client-v2.2-windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -57,9 +57,9 @@ jobs:
           "OPENSSL_LIB_DIR=$opensslDir\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "$opensslDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build echo-server & 6 Dynamic Libraries (Release)
+      - name: Build echo-server (SQLite + MySQL/MariaDB + Redis) & 6 Dynamic Libraries (Release)
         run: |
-          cargo build --release -p echo-server
+          cargo build --release -p echo-server --features store-sqlite,store-mariadb-redis
           cargo build --release -p echo-bridge -p echo-crypto -p echo-storage -p echo-net -p echo-av -p echo-wasm-host --lib
 
       - name: Verify Zero Leaked sqlite3_* Symbols (Linux)
@@ -119,9 +119,10 @@ jobs:
       - name: Package Linux Release Archives (Server & Client)
         if: runner.os == 'Linux'
         run: |
-          mkdir -p staging/lib
+          mkdir -p staging/lib staging/deploy
           cp target/release/echo-server staging/
           cp target/release/libecho_*.so staging/lib/
+          cp deploy/echo-server.toml.example deploy/echo-server.compose.toml deploy/docker-compose.yml staging/deploy/
           tar -czf "${{ matrix.server_artifact }}.tar.gz" -C staging .
           sha256sum "${{ matrix.server_artifact }}.tar.gz" > "${{ matrix.server_artifact }}.tar.gz.sha256"
 
@@ -132,9 +133,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path staging\lib | Out-Null
+          New-Item -ItemType Directory -Force -Path staging\lib, staging\deploy | Out-Null
           Copy-Item target\release\echo-server.exe staging\
           Copy-Item target\release\echo_*.dll staging\lib\
+          Copy-Item deploy\echo-server.toml.example, deploy\echo-server.compose.toml, deploy\docker-compose.yml staging\deploy\ -Force
           $opensslDlls = Get-ChildItem "$env:OPENSSL_DIR\bin\libcrypto*.dll", "$env:OPENSSL_DIR\bin\libssl*.dll" -ErrorAction SilentlyContinue
           if ($opensslDlls) {
             Copy-Item $opensslDlls staging\ -Force
@@ -247,19 +249,24 @@ jobs:
             rm -rf android/app/src/main/kotlin/org/echo/echo_flutter
           fi
           flutter pub get
-          flutter build apk --release
+          flutter build apk --release --split-per-abi
+          flutter build appbundle --release
 
-      - name: Package Android Release APK
+      - name: Package Android Release APK & AAB
         run: |
-          cp apps/echo_flutter/build/app/outputs/flutter-apk/app-release.apk echo-client-v2.1-android.apk
-          sha256sum echo-client-v2.1-android.apk > echo-client-v2.1-android.apk.sha256
+          cp apps/echo_flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk echo-client-v2.2-android-arm64.apk
+          cp apps/echo_flutter/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk echo-client-v2.2-android-armv7.apk
+          cp apps/echo_flutter/build/app/outputs/flutter-apk/app-x86_64-release.apk echo-client-v2.2-android-x86_64.apk
+          cp apps/echo_flutter/build/app/outputs/bundle/release/app-release.aab echo-client-v2.2-android.aab
+          sha256sum echo-client-v2.2-android-*.apk echo-client-v2.2-android.aab > echo-client-v2.2-android.sha256
 
       - uses: actions/upload-artifact@v5
         with:
-          name: echo-client-v2.1-android
+          name: echo-client-v2.2-android
           path: |
-            echo-client-v2.1-android.apk
-            echo-client-v2.1-android.apk.sha256
+            echo-client-v2.2-android-*.apk
+            echo-client-v2.2-android.aab
+            echo-client-v2.2-android.sha256
 
   publish-release:
     name: Create GitHub Release

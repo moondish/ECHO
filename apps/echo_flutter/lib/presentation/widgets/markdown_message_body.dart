@@ -19,6 +19,7 @@ class MarkdownMessageBody extends StatelessWidget {
     required this.tokens,
     required this.copyCodeLabel,
     this.onCopied,
+    this.onCodeCopied,
   });
 
   final String text;
@@ -26,6 +27,7 @@ class MarkdownMessageBody extends StatelessWidget {
   final EchoThemeTokens tokens;
   final String copyCodeLabel;
   final VoidCallback? onCopied;
+  final ValueChanged<String>? onCodeCopied;
 
   @override
   Widget build(BuildContext context) {
@@ -82,8 +84,12 @@ class MarkdownMessageBody extends StatelessWidget {
                 GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: () {
-                    Clipboard.setData(ClipboardData(text: code));
-                    onCopied?.call();
+                    if (onCodeCopied != null) {
+                      onCodeCopied!(code);
+                    } else {
+                      Clipboard.setData(ClipboardData(text: code));
+                      onCopied?.call();
+                    }
                   },
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),

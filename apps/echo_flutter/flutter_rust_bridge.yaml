@@ -1,7 +1,0 @@
-rust_input: crate::api
-rust_root: ../../crates/echo-bridge
-dart_output: lib/infrastructure/bridge/generated
-c_output: linux/frb_generated.h
-full_dep: true
-default_external_library_loader:
-  stem: echo_bridge

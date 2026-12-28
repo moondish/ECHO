@@ -2,9 +2,10 @@
 //! QR pairing & history migration, `echo-media://` Range protocol, and anti-hijacking
 //! `DynamicLibLoader` (WP-2B/3A).
 //!
-//! Business logic strictly forbids `unsafe` code (`#![forbid(unsafe_code)]`).
+//! Business logic strictly denies `unsafe` code (`#![deny(unsafe_code)]`), permitting it
+//! ONLY inside the audited `libloading` `dlopen` boundary in [`loader`].
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod accounts;

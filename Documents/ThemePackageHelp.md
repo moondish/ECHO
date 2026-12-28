@@ -177,3 +177,97 @@ world echo-mod-world {
 1. 模组必须为纯确定性逻辑或仅使用 `host` 接口能力，禁止依赖 WASI 网络 / 文件系统。
 2. 卡片输出只能是 §2.4 白名单 JSON 组件树；客户端**不存在 HTML / JS 渲染路径**。
 3. 社区分发模组建议使用开发者密钥签名；安装与提权需用户通过原生确认弹窗（Presence Challenge + 生物识别 / PIN）显式授权。
+
+---
+
+## 3. 运行时热加载多语言包（`.echolang.json`）
+
+ECHO 客户端不使用需要重新编译的静态 ARB 文件，而是采用内置字典（`zh-CN`、`en-US`，单测强制 100% Key 对齐）+ 外部 `.echolang.json` 热加载机制。
+
+### 3.1 安全约束与监听目录
+
+| 规则 / 路径 | 规范 |
+| :--- | :--- |
+| 文件大小上限 | 单文件 `≤ 1 MiB`（`kMaxLangPackBytes`） |
+| 词条数上限 | `≤ 10,000` 条（`kMaxLangPackEntries`） |
+| `schemaVersion` | 必须为整数 `1` |
+| `code` 格式 | 正则 `^[a-zA-Z0-9_-]{2,24}$`（如 `ja-JP`、`zh-TW`、`zh-CN`） |
+| Linux 监听目录 | `~/.config/echo/langs/*.echolang.json`（优先 `$XDG_CONFIG_HOME/echo/langs/`） |
+| Windows 监听目录 | `%APPDATA%\echo\langs\*.echolang.json` |
+| 回退链（Fallback Chain） | `activePack[key] -> fallbackPack[key] -> builtInZhCn[key] -> key` |
+
+- 客户端通过 `Directory.watch()` 实时监听语言包目录，放入或保存 `.echolang.json` 后自动热重载，无需重启。
+- 外部语言包的 `code` 若与内置语种（如 `zh-CN`）一致，支持**局部覆写**任意词条，未填写的词条自动沿回退链补齐。
+- 设置页支持一键导出完整模板 `.echolang.json` 或直接粘贴 JSON 导入。
+
+### 3.2 语言包 JSON 示例
+
+```json
+{
+  "schemaVersion": 1,
+  "code": "ja-JP",
+  "name": "日本語 (Community)",
+  "fallback": "en-US",
+  "strings": {
+    "app.title": "ECHO",
+    "common.cancel": "キャンセル",
+    "common.confirm": "確認",
+    "settings.backupExported": "{count} 件のメッセージを {path} に書き出しました"
+  }
+}
+```
+
+占位符采用 `{name}` 语法（例如 `{count}`、`{path}`、`{error}`），运行时按参数表安全字面替换，不做任何代码求值。
+
+---
+
+## 4. 加密金库备份格式（`.echobak`）
+
+用户可在设置页使用自定义口令（至少 8 字符）将当前账号的会话列表、SQLCipher 消息与消息富元数据导出为离线 `.echobak` 文件，并可跨设备导入合并。
+
+### 4.1 二进制封装布局
+
+```text
++---------------+-------------------+---------------------------------------+
+| Magic (4 B)   | Salt (32 B)       | AEAD Ciphertext (变长)                 |
+| "ECBK"        | OS CSPRNG 随机盐   | XChaCha20-Poly1305(key, AAD, JSON)    |
++---------------+-------------------+---------------------------------------+
+```
+
+- **密钥派生（v2.2）**：`Argon2id`（`m = 16 MiB, t = 2, p = 2`，输出 32 字节），输入绑定域标签 `ECHO-v2.2-LOCAL-VAULT-WRAP`、完整 `account_id`、用户备份口令与 32 字节随机盐；导入时若 Argon2id 解封失败，自动兼容回退尝试 v2.1 `HKDF-BLAKE3` 历史备份。
+- **AEAD 与 AAD**：`XChaCha20-Poly1305`，关联数据固定为 `ECHO-v2.1-ENCRYPTED-BACKUP`。
+
+### 4.2 内部明文快照 JSON 结构
+
+```json
+{
+  "schema_version": 1,
+  "account_id": "alice@node.example.org",
+  "exported_at_ms": 1798351200000,
+  "conversations": [ /* PersistedConversationMeta[] */ ],
+  "messages": [ /* StoredMessage[] */ ],
+  "msg_meta": { "<msg_id>": { /* StoredMessageMeta */ } }
+}
+```
+
+导入时按 `conversation.id` 与 `(conversation_id, sender_uid, sender_device_id, msg_id)` 幂等合并，不覆盖已有历史记录，并写入本地加密安全审计日志。
+
+---
+
+## 5. 内置斜杠命令、液体玻璃预设与程序化壁纸
+
+### 5.1 内置 5 个实用 WASM 模组斜杠命令
+
+| 模组 ID | 斜杠命令 | 参数格式 | 卡片类型 | 按钮 `action_id` 约定 |
+| :--- | :--- | :--- | :--- | :--- |
+| `org.echo.mod.poll` | `/poll` | `问题 \| 选项1 \| 选项2 ...` | `org.echo.card.poll.v1` | `vote:<index>:<option>` |
+| `org.echo.mod.todo` | `/todo` | `清单标题 \| 任务1 \| 任务2 ...` | `org.echo.card.todo.v1` | `todo:toggle:<index>:<task>` |
+| `org.echo.mod.meeting` | `/meet` | `主题 \| 时间 \| 地点` | `org.echo.card.meeting.v1` | `meet:rsvp:(accept\|tentative\|decline)` |
+| `org.echo.mod.calc` | `/calc` | 四则算术表达式（如 `(12+8)*3.5`） | `org.echo.card.calc.v1` | 只读结果卡片 |
+| `org.echo.mod.dice` | `/roll` | `NdM`（如 `2d6`）或 `候选项1 \| 候选项2 ...` 抽签 | `org.echo.card.dice.v1` | 只读结果卡片 |
+
+### 5.2 HyperOS 4 液体玻璃 4 档预设与程序化壁纸
+
+客户端 `UiPrefsStore`（`ui_prefs.json`）支持以下纯本地渲染参数（零网络拉取）：
+- **液体玻璃预设**：`off`（关闭，零模糊开销）、`subtle`（轻透磨砂）、`balanced`（默认均衡液体玻璃）、`crystal`（高透强折射）；同时允许微调模糊半径（`0..64 px`）、表面不透明度、组件圆角与全局/字体缩放。
+- **纯本地程序化聊天壁纸（`ChatWallpaperLayer`）**：通过 `CustomPainter` 离线绘制，支持纯色、极光渐变、几何网格与星云等本地预设，不读取外部图片 URL。

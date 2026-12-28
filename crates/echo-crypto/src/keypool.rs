@@ -84,6 +84,8 @@ pub struct ComponentKeyPool {
     next_key_id: u32,
     kem_keys: BTreeMap<KemAlg, (u32, ComponentKemKeypair)>,
     sig_keys: BTreeMap<SigAlg, (u32, ComponentSigKeypair)>,
+    /// One-time single-use KEM PreKeys (`one_time: true`), keyed by `(alg, key_id)`.
+    one_time_kems: BTreeMap<(KemAlg, u32), ComponentKemKeypair>,
     capabilities: PeerCapabilities,
 }
 
@@ -124,6 +126,7 @@ impl ComponentKeyPool {
             next_key_id,
             kem_keys,
             sig_keys,
+            one_time_kems: BTreeMap::new(),
             capabilities: PeerCapabilities::default_for_build(preferred, require_pqc_floor),
         })
     }
@@ -169,6 +172,51 @@ impl ComponentKeyPool {
     /// Returns the next monotonic key ID (useful when rotating/replenishing one-time PreKeys).
     pub fn next_key_id(&self) -> u32 {
         self.next_key_id
+    }
+
+    /// Generates a batch of single-use (`one_time: true`) KEM PreKeys for `alg` (capped at 64)
+    /// and returns their public wire [`ComponentKeyEntry`] records for server upload (`WP-14`).
+    pub fn generate_one_time_kem_batch(
+        &mut self,
+        alg: KemAlg,
+        count: usize,
+    ) -> Result<Vec<ComponentKeyEntry>, CryptoError> {
+        let count = count.clamp(1, 64);
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let kid = self.next_key_id;
+            self.next_key_id = self
+                .next_key_id
+                .checked_add(1)
+                .ok_or_else(|| CryptoError::InvalidArg("keypool key_id overflow".into()))?;
+            let kp = component_kem_keygen(alg)?;
+            entries.push(ComponentKeyEntry {
+                alg_id: alg.id(),
+                key_id: kid,
+                pubkey: kp.public.pk.clone(),
+            });
+            self.one_time_kems.insert((alg, kid), kp);
+        }
+        Ok(entries)
+    }
+
+    /// Consumes a single-use KEM PreKey by `(alg, key_id)` and immediately deletes it from the pool
+    /// (preventing reuse across two handshakes).
+    pub fn consume_one_time_kem(
+        &mut self,
+        alg: KemAlg,
+        key_id: u32,
+    ) -> Result<ComponentKemKeypair, CryptoError> {
+        self.one_time_kems.remove(&(alg, key_id)).ok_or_else(|| {
+            CryptoError::InvalidArg(format!(
+                "one-time PreKey ({alg:?}, key_id={key_id}) missing or already consumed"
+            ))
+        })
+    }
+
+    /// Returns the number of remaining unconsumed one-time KEM PreKeys for `alg`.
+    pub fn one_time_kem_count(&self, alg: KemAlg) -> usize {
+        self.one_time_kems.keys().filter(|(a, _)| *a == alg).count()
     }
 
     /// Assembles fresh ephemeral ratchet keypairs for all KEMs in `policy` and initiates an
@@ -347,6 +395,7 @@ impl ComponentKeyPool {
             next_key_id: u32,
             kem_keys: Vec<(KemAlg, u32, &'a ComponentKemPublicKey, &'a [u8])>,
             sig_keys: Vec<(SigAlg, u32, &'a ComponentSigPublicKey, &'a [u8])>,
+            one_time_kems: Vec<(KemAlg, u32, &'a ComponentKemPublicKey, &'a [u8])>,
             capabilities: &'a PeerCapabilities,
         }
 
@@ -362,6 +411,11 @@ impl ComponentKeyPool {
                 .sig_keys
                 .iter()
                 .map(|(&alg, (kid, kp))| (alg, *kid, &kp.public, kp.secret_bytes()))
+                .collect(),
+            one_time_kems: self
+                .one_time_kems
+                .iter()
+                .map(|(&(alg, kid), kp)| (alg, kid, &kp.public, kp.secret_bytes()))
                 .collect(),
             capabilities: &self.capabilities,
         };
@@ -405,6 +459,8 @@ impl ComponentKeyPool {
             next_key_id: u32,
             kem_keys: Vec<(KemAlg, u32, ComponentKemPublicKey, Vec<u8>)>,
             sig_keys: Vec<(SigAlg, u32, ComponentSigPublicKey, Vec<u8>)>,
+            #[serde(default)]
+            one_time_kems: Vec<(KemAlg, u32, ComponentKemPublicKey, Vec<u8>)>,
             capabilities: PeerCapabilities,
         }
 
@@ -447,11 +503,16 @@ impl ComponentKeyPool {
         for (alg, kid, pubk, sk) in parsed.sig_keys {
             sig_keys.insert(alg, (kid, ComponentSigKeypair::from_raw(pubk, sk)));
         }
+        let mut one_time_kems = BTreeMap::new();
+        for (alg, kid, pubk, sk) in parsed.one_time_kems {
+            one_time_kems.insert((alg, kid), ComponentKemKeypair::from_raw(pubk, sk));
+        }
         Ok(Self {
             device_id: parsed.device_id,
             next_key_id: parsed.next_key_id,
             kem_keys,
             sig_keys,
+            one_time_kems,
             capabilities: parsed.capabilities,
         })
     }

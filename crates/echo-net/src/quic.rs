@@ -1,21 +1,24 @@
 //! Real `quinn` QUIC (TLS 1.3) P2P endpoint carrying multiplexed `EchoFrameV2` streams
 //! with peer-certificate BLAKE3 fingerprint pinning (no WebPKI CA dependency for P2P).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use echo_proto::{
-    CompressionAlgo, EchoFrameV2, StreamType, FRAME_HEADER_LEN, MAX_CONTROL_FRAME_BYTES,
-};
+use echo_proto::models::{RouteControlMessage, RoutedEnvelope};
+use echo_proto::{CompressionAlgo, EchoFrameV2, StreamType, FRAME_HEADER_LEN};
+use prost::Message as ProstMessage;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
+use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use subtle::ConstantTimeEq;
 
 use crate::error::NetError;
+use crate::route::enforce_not_exit_node_target;
+use crate::transport::StreamPriority;
 
 /// ALPN protocol identifier for ECHO v2 QUIC streams.
 pub const ECHO_QUIC_ALPN: &[u8] = b"echo-v2";
@@ -144,13 +147,31 @@ pub fn create_pinned_quic_client(
     Ok(endpoint)
 }
 
-/// Writes an [`EchoFrameV2`] onto a QUIC [`SendStream`].
+/// Maps ECHO [`StreamPriority`] levels onto `quinn` stream scheduling priority integers.
+#[inline]
+pub const fn quic_priority_for(priority: StreamPriority) -> i32 {
+    match priority {
+        StreamPriority::P0RealtimeControl => 100,
+        StreamPriority::P1ChatAndAck => 60,
+        StreamPriority::P2SyncAndThumb => 30,
+        StreamPriority::P3FileChunk => 0,
+    }
+}
+
+/// Maps an [`EchoFrameV2`] [`StreamType`] to its canonical [`StreamPriority`].
+#[inline]
+pub const fn priority_for_stream_type(stream_type: StreamType) -> StreamPriority {
+    StreamPriority::for_stream_type(stream_type)
+}
+
+/// Writes an [`EchoFrameV2`] onto a QUIC [`SendStream`] and applies `quinn` stream priority.
 pub async fn quic_write_frame(
     send: &mut SendStream,
     stream_type: StreamType,
     compression: CompressionAlgo,
     payload: Bytes,
 ) -> Result<(), NetError> {
+    let _ = send.set_priority(quic_priority_for(priority_for_stream_type(stream_type)));
     let wire = EchoFrameV2 {
         stream_type,
         compression,
@@ -163,16 +184,19 @@ pub async fn quic_write_frame(
         .map_err(|e| NetError::Unreachable(format!("quic write: {e}")))
 }
 
-/// Reads and decodes an [`EchoFrameV2`] from a QUIC [`RecvStream`] with pre-allocation length check.
+/// Reads and decodes an [`EchoFrameV2`] from a QUIC [`RecvStream`] using per-stream-type
+/// pre-allocation bounds (supports 1 MiB `FileChunk` and 1.2 MiB `Routed` frames, `WP-16`).
 pub async fn quic_read_frame(recv: &mut RecvStream) -> Result<EchoFrameV2, NetError> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     recv.read_exact(&mut header)
         .await
         .map_err(|e| NetError::Unreachable(format!("quic read header: {e}")))?;
+    let stream_type = StreamType::from_u8(header[4])?;
+    let max_len = stream_type.max_payload_bytes();
     let payload_len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
-    if payload_len > MAX_CONTROL_FRAME_BYTES {
+    if payload_len > max_len {
         return Err(NetError::QuotaExceeded(format!(
-            "quic frame {payload_len} exceeds {MAX_CONTROL_FRAME_BYTES}"
+            "quic {stream_type:?} frame {payload_len} exceeds {max_len}"
         )));
     }
     let mut buf = vec![0u8; FRAME_HEADER_LEN + payload_len];
@@ -182,4 +206,102 @@ pub async fn quic_read_frame(recv: &mut RecvStream) -> Result<EchoFrameV2, NetEr
         .map_err(|e| NetError::Unreachable(format!("quic read payload: {e}")))?;
     let (frame, _) = EchoFrameV2::decode(&buf)?;
     Ok(frame)
+}
+
+/// Production QUIC P2P link layer multiplexing `StreamType::Route`, `StreamType::Routed`,
+/// and general `EchoFrameV2` streams over pinned TLS 1.3 `quinn::Connection` links (`WP-16`).
+#[derive(Debug, Default)]
+pub struct QuicLinkLayer {
+    peers: HashMap<String, Connection>,
+}
+
+impl QuicLinkLayer {
+    /// Creates an empty [`QuicLinkLayer`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an established pinned QUIC connection for `peer_device_id`.
+    pub fn register_peer(
+        &mut self,
+        peer_device_id: impl Into<String>,
+        conn: Connection,
+    ) -> Result<(), NetError> {
+        let peer_id = peer_device_id.into();
+        enforce_not_exit_node_target(&peer_id)?;
+        self.peers.insert(peer_id, conn);
+        Ok(())
+    }
+
+    /// Removes and closes the connection for `peer_device_id`.
+    pub fn remove_peer(&mut self, peer_device_id: &str) {
+        if let Some(conn) = self.peers.remove(peer_device_id) {
+            conn.close(0u32.into(), b"peer removed");
+        }
+    }
+
+    /// Returns sorted connected neighbor IDs whose QUIC connection is still open.
+    pub fn connected_neighbors(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(_, c)| c.close_reason().is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Sends a prioritized `EchoFrameV2` over a fresh unidirectional QUIC stream to `next_hop`.
+    pub async fn send_frame(
+        &self,
+        next_hop: &str,
+        stream_type: StreamType,
+        compression: CompressionAlgo,
+        payload: Bytes,
+    ) -> Result<(), NetError> {
+        enforce_not_exit_node_target(next_hop)?;
+        let conn = self
+            .peers
+            .get(next_hop)
+            .ok_or_else(|| NetError::Unreachable(format!("quic neighbor {next_hop} not connected")))?;
+        let mut send = conn
+            .open_uni()
+            .await
+            .map_err(|e| NetError::Unreachable(format!("quic open_uni to {next_hop}: {e}")))?;
+        quic_write_frame(&mut send, stream_type, compression, payload).await?;
+        send.finish()
+            .map_err(|e| NetError::Unreachable(format!("quic finish stream: {e}")))?;
+        Ok(())
+    }
+
+    /// Sends a signed [`RouteControlMessage`] on `StreamType::Route` (P0 priority).
+    pub async fn send_route_control(
+        &self,
+        next_hop: &str,
+        msg: &RouteControlMessage,
+    ) -> Result<(), NetError> {
+        self.send_frame(
+            next_hop,
+            StreamType::Route,
+            CompressionAlgo::None,
+            Bytes::from(msg.encode_to_vec()),
+        )
+        .await
+    }
+
+    /// Sends an onion-wrapped [`RoutedEnvelope`] on `StreamType::Routed` (P2 priority).
+    pub async fn send_routed(
+        &self,
+        next_hop: &str,
+        envelope: &RoutedEnvelope,
+    ) -> Result<(), NetError> {
+        self.send_frame(
+            next_hop,
+            StreamType::Routed,
+            CompressionAlgo::None,
+            Bytes::from(envelope.encode_to_vec()),
+        )
+        .await
+    }
 }

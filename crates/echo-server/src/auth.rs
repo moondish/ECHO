@@ -45,9 +45,13 @@ pub enum ServerError {
     Crypto(#[from] echo_crypto::CryptoError),
 }
 
+/// Maximum failed OTP verification attempts before an ephemeral OTP entry is burned (`WP-15`).
+pub const MAX_OTP_ATTEMPTS: u32 = 5;
+
 struct OtpEntry {
     otp_hash: [u8; 32],
     expires_at_ms: u64,
+    failed_attempts: u32,
 }
 
 /// Zero-retention in-memory email OTP anti-abuse store (`PLAN_v2.1.md` §3.2).
@@ -90,6 +94,7 @@ impl EphemeralEmailOtpStore {
             OtpEntry {
                 otp_hash,
                 expires_at_ms: now_ms.saturating_add(EMAIL_OTP_TTL_MS),
+                failed_attempts: 0,
             },
         );
     }
@@ -104,15 +109,22 @@ impl EphemeralEmailOtpStore {
     ) -> Result<[u8; 32], ServerError> {
         self.purge_expired(now_ms);
         let email_key = self.hash_email(email);
-        let Some(entry) = self.pending.get(&email_key) else {
+        let presented_hash = self.hash_otp(&email_key, otp_code);
+        let Some(entry) = self.pending.get_mut(&email_key) else {
             return Err(ServerError::Unauthorized("OTP not found or expired".into()));
         };
         if now_ms > entry.expires_at_ms {
             self.pending.remove(&email_key);
             return Err(ServerError::Unauthorized("OTP expired".into()));
         }
-        let presented_hash = self.hash_otp(&email_key, otp_code);
         if !bool::from(entry.otp_hash.ct_eq(&presented_hash)) {
+            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+            if entry.failed_attempts >= MAX_OTP_ATTEMPTS {
+                self.pending.remove(&email_key);
+                return Err(ServerError::QuotaExceeded(
+                    "OTP locked out after too many failed attempts".into(),
+                ));
+            }
             return Err(ServerError::Unauthorized("OTP mismatch".into()));
         }
 

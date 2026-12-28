@@ -21,6 +21,7 @@ class CallOverlayBar extends StatefulWidget {
     required this.strings,
     required this.onAnswer,
     required this.onHangup,
+    this.onRotateKey,
   });
 
   final ActiveCallView call;
@@ -29,6 +30,7 @@ class CallOverlayBar extends StatefulWidget {
   final EchoStrings strings;
   final VoidCallback onAnswer;
   final VoidCallback onHangup;
+  final VoidCallback? onRotateKey;
 
   @override
   State<CallOverlayBar> createState() => _CallOverlayBarState();
@@ -108,7 +110,8 @@ class _CallOverlayBarState extends State<CallOverlayBar> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '${s.t('home.callSasLabel', {'words': c.sasWords.join(' · ')})}   |   '
+                    '${s.t('home.callSasLabel', {'words': (c.sasWords6.isNotEmpty ? c.sasWords6 : c.sasWords).join(' · ')})}   |   '
+                    'E#${c.keyEpoch}   |   '
                     '${s.t('home.callCodecMeta', {'audio': c.audioCodec.toUpperCase(), 'video': c.videoEnabled ? c.videoCodec.toUpperCase() : 'AUDIO', 'frames': c.sframeFramesVerified})}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -140,6 +143,13 @@ class _CallOverlayBarState extends State<CallOverlayBar> {
                                                 onPressed: () => setState(() => _speakerOn = !_speakerOn),
               ),
               const SizedBox(width: 6),
+              if (widget.onRotateKey != null) ...[
+                EchoActionButton(
+                  label: s.t('home.callRekey'),
+                  onPressed: widget.onRotateKey!,
+                ),
+                const SizedBox(width: 6),
+              ],
             ],
             EchoActionButton(
               label: s.t('home.callHangup'),

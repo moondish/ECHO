@@ -23,6 +23,7 @@ abstract interface class EchoApi {
     required String nodeHost,
     required String password,
     String? emailOtp,
+    String? inviteCode,
   });
 
   /// Recovers an account when all old devices are offline using password + 24-word mnemonic.
@@ -179,6 +180,38 @@ abstract interface class EchoApi {
   /// Ends an active or ringing SFrame E2EE call.
   Future<void> endCall(String accountId, String callId);
 
+  /// Rotates the SFrame key epoch on an active encrypted call (`WP-19`).
+  Future<ActiveCallView> rotateCallKeyEpoch(String accountId, String callId);
+
+  /// Issues a single-session loopback HTTP Range streaming URL for `chunkRef` (`WP-19`).
+  Future<MediaStreamGrantView> issueMediaStreamGrant(String accountId, String chunkRef);
+
+  /// Revokes a previously issued loopback media stream grant (`WP-19`).
+  Future<bool> revokeMediaStreamGrant(String tokenId);
+
+  /// Approves a new device's QR pairing URI and uploads the encrypted migration bundle (`WP-18`).
+  Future<QrPairingApprovalView> approveQrPairing(
+    String accountId,
+    String qrUri, {
+    String? newDeviceLabel,
+  });
+
+  /// Sends a stranger introduction request to `recipientUid` (`WP-15`).
+  Future<void> sendStrangerRequest(String accountId, String recipientUid, String introText);
+
+  /// Lists pending stranger contact requests for `accountId` (`WP-15`).
+  Future<List<StrangerRequestView>> listStrangerRequests(String accountId);
+
+  /// Accepts or rejects a pending stranger contact request (`WP-15`).
+  Future<void> decideStrangerRequest(
+    String accountId,
+    String requestId, {
+    required bool accept,
+  });
+
+  /// Fetches `.well-known/echo-node` discovery metadata for `nodeHost` (`WP-17`).
+  Future<NodeDescriptorView> fetchNodeDescriptor(String nodeHost);
+
   /// Lists active/ringing SFrame E2EE calls.
   Future<List<ActiveCallView>> getActiveCalls(String accountId);
 
@@ -252,8 +285,15 @@ abstract interface class EchoApi {
   /// Validates an `.echotheme.json` document on the Rust side before applying.
   Future<void> validateThemeJson(String rawJson);
 
-  /// Dispatches a slash command or interactive button action to a sandboxed WASM mod.
-  Future<String> invokeWasmModAction(String modId, String actionId);
+  /// Dispatches a slash command or interactive button action to a sandboxed WASM mod
+  /// and broadcasts stateful E2EE `card_action` updates when `targetMsgId` is supplied.
+  Future<String> invokeWasmModAction(
+    String modId,
+    String actionId, {
+    String? accountId,
+    String? conversationId,
+    String? targetMsgId,
+  });
 
   /// Stream of live route status updates pushed from Rust `libecho_bridge`.
   Stream<RouteStatusView> watchRouteStatus();

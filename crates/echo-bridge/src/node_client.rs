@@ -11,8 +11,10 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use bytes::Bytes;
+use echo_crypto::opaque::{OpaqueLoginChallenge, OpaqueLoginFinish};
 use echo_proto::{
-    CompressionAlgo, EchoFrameV2, StreamType, FRAME_HEADER_LEN, MAX_CONTROL_FRAME_BYTES,
+    CompressionAlgo, EchoFrameV2, FrameReassembler, StreamType, FRAME_HEADER_LEN,
+    MAX_CONTROL_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,12 +61,12 @@ pub fn split_federated_id(id: &str) -> Result<(&str, &str), BridgeError> {
     let trimmed = id.trim();
     let Some((user, host)) = trimmed.split_once('@') else {
         return Err(BridgeError::InvalidArg(format!(
-            "无效的联邦账号格式 '{trimmed}'，应为 user@host 或 user@127.0.0.1:7443"
+            "无效的通用账号格式 '{trimmed}'，应为 user@host 或 user@127.0.0.1:7443"
         )));
     };
     if user.is_empty() || host.is_empty() || host.contains('@') {
         return Err(BridgeError::InvalidArg(format!(
-            "无效的联邦账号格式 '{trimmed}'"
+            "无效的通用账号格式 '{trimmed}'"
         )));
     }
     Ok((user, host))
@@ -367,6 +369,38 @@ pub struct WireAccountBootstrapRequest {
     pub root_key_backup: Option<WireRootKeyBackupRow>,
 }
 
+/// Mirror of `echo_server::store::StrangerRequestRecord`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireStrangerRequestRecord {
+    /// Unique request ID.
+    pub request_id: String,
+    /// Target recipient UID.
+    pub recipient_uid: String,
+    /// Sender UID.
+    pub sender_uid: String,
+    /// Encrypted introduction bytes.
+    pub encrypted_intro: Vec<u8>,
+    /// Created timestamp in ms.
+    pub created_at: u64,
+    /// Expiration timestamp in ms.
+    pub expires_at: u64,
+}
+
+/// Mirror of `echo_server::store::WellKnownNodeDescriptor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireWellKnownNodeDescriptor {
+    /// Canonical node host.
+    pub node_host: String,
+    /// Protocol version (`"2.2"`).
+    pub protocol_version: String,
+    /// Whether S2S federation is enabled.
+    pub federation_enabled: bool,
+    /// Whether registration requires an operator invite code.
+    pub require_invite_code: bool,
+    /// Registration PoW difficulty bits if enabled.
+    pub registration_pow_bits: Option<u8>,
+}
+
 /// Wire RPC request matching `echo_server::server::NodeRpcRequest` 1:1.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireNodeRpcRequest {
@@ -426,6 +460,18 @@ pub enum WireNodeRpcRequest {
         #[serde(default)]
         session_token: Option<Vec<u8>>,
     },
+    /// Post an encrypted rendezvous coordinate packet (`--public-rendezvous`).
+    RendezvousPost {
+        /// Ephemeral rendezvous pair token.
+        pair_token: [u8; 32],
+        /// Encrypted coordinate payload.
+        encrypted_coord: Vec<u8>,
+    },
+    /// Take and immediately destroy ephemeral rendezvous coordinates.
+    RendezvousTake {
+        /// Ephemeral rendezvous pair token.
+        pair_token: [u8; 32],
+    },
     /// Request a single-use Proof-of-Work challenge for registration or login.
     RequestPowChallenge {
         /// Protected action (`Register` or `Login`).
@@ -479,6 +525,101 @@ pub enum WireNodeRpcRequest {
         #[serde(default)]
         session_token: Option<Vec<u8>>,
     },
+    /// Step 1 of two-step server OPAQUE login (`WP-14`).
+    OpaqueLoginStart {
+        /// Account UID.
+        uid: String,
+        /// Client ephemeral X25519 public key.
+        client_eph_pk: [u8; 32],
+    },
+    /// Step 2 of two-step server OPAQUE login (`WP-14`).
+    OpaqueLoginFinish {
+        /// Ephemeral KE state ID.
+        ke_id: String,
+        /// Client MAC proof.
+        finish: OpaqueLoginFinish,
+        /// Device ID to refresh session token for.
+        #[serde(default)]
+        device_id: Option<String>,
+        /// New session token hash.
+        #[serde(default)]
+        session_token_hash: Option<[u8; 32]>,
+    },
+    /// Redeem an operator registration invite code before `AccountBootstrap` (`WP-15`).
+    RedeemInviteCode {
+        /// Raw invite code string.
+        raw_code: String,
+        /// Target UID.
+        uid: String,
+    },
+    /// Send an opaque encrypted stranger introduction (`WP-15`).
+    StrangerRequestSend {
+        /// Recipient UID.
+        recipient_uid: String,
+        /// Sender UID.
+        sender_uid: String,
+        /// Opaque encrypted introduction payload.
+        encrypted_intro: Vec<u8>,
+    },
+    /// Fetch pending stranger requests (`WP-15`).
+    StrangerRequestFetch {
+        /// Recipient UID.
+        recipient_uid: String,
+        /// Raw session token proving ownership.
+        session_token: Vec<u8>,
+    },
+    /// Accept or reject a pending stranger request (`WP-15`).
+    StrangerRequestDecision {
+        /// Recipient UID.
+        recipient_uid: String,
+        /// Target request ID.
+        request_id: String,
+        /// Whether accepted.
+        accept: bool,
+        /// Raw session token proving ownership.
+        session_token: Vec<u8>,
+    },
+    /// Upload an encrypted QR pairing transfer bundle into ephemeral `HotStore` (`pair:*`, 120s TTL, `WP-18`).
+    QrPairingPost {
+        /// Ephemeral pairing token.
+        pair_token: [u8; 32],
+        /// Encrypted transfer bundle bytes.
+        payload: Vec<u8>,
+    },
+    /// Take and immediately destroy an ephemeral QR pairing transfer bundle (`WP-18`).
+    QrPairingTake {
+        /// Ephemeral pairing token.
+        pair_token: [u8; 32],
+    },
+    /// Fetch `.well-known/echo-node` discovery descriptor (`WP-17`).
+    FetchWellKnownNode,
+    /// S2S federated account directory lookup (`WP-17`).
+    FederatedFetchAccount {
+        /// Calling origin domain.
+        origin_domain: String,
+        /// Target UID hosted on remote node.
+        target_uid: String,
+    },
+    /// S2S federated componentized PreKeys fetch (`WP-17`).
+    FederatedFetchComponentPreKeys {
+        /// Calling origin domain.
+        origin_domain: String,
+        /// Target device ID.
+        device_id: String,
+        /// Multi-select algorithm IDs.
+        alg_ids: Vec<u32>,
+    },
+    /// S2S federated mailbox delivery (`WP-17`).
+    FederatedMailboxDeliver {
+        /// Calling origin domain.
+        origin_domain: String,
+        /// Recipient queue ID.
+        queue_id: Vec<u8>,
+        /// Delivery capability token.
+        capability_token: [u8; 32],
+        /// Opaque E2EE outer ciphertext.
+        outer_ciphertext: Vec<u8>,
+    },
 }
 
 /// Wire RPC response matching `echo_server::server::NodeRpcResponse` 1:1.
@@ -505,6 +646,11 @@ pub enum WireNodeRpcResponse {
     Acked {
         /// Number of deleted envelopes.
         purged: usize,
+    },
+    /// Consumed rendezvous coordinates.
+    Coordinates {
+        /// Encrypted coordinate packets.
+        coords: Vec<Vec<u8>>,
     },
     /// Issued single-use Proof-of-Work challenge.
     PowChallengeIssued(WirePowChallenge),
@@ -539,6 +685,30 @@ pub enum WireNodeRpcResponse {
         /// Revoked device ID.
         device_id: String,
     },
+    /// Step 1 OPAQUE login challenge response (`WP-14`).
+    OpaqueChallengeIssued {
+        /// Ephemeral KE handle.
+        ke_id: String,
+        /// Server challenge.
+        challenge: OpaqueLoginChallenge,
+    },
+    /// Step 2 OPAQUE login success (`WP-14`).
+    OpaqueLoginAuthenticated {
+        /// Canonical authenticated UID.
+        uid: String,
+    },
+    /// Pending stranger contact requests (`WP-15`).
+    StrangerRequests {
+        /// Pending records.
+        items: Vec<WireStrangerRequestRecord>,
+    },
+    /// Consumed ephemeral QR pairing transfer bundle (`WP-18`).
+    QrPairingBundle {
+        /// Encrypted transfer payload if available.
+        payload: Option<Vec<u8>>,
+    },
+    /// Public `.well-known/echo-node` discovery descriptor (`WP-17`).
+    WellKnownNode(WireWellKnownNodeDescriptor),
     /// Server-side error response.
     Error {
         /// Human-readable error message.
@@ -613,31 +783,40 @@ impl NodeRpcClient {
             .flush()
             .map_err(|e| BridgeError::Io(format!("刷新节点 '{node_host}' 缓冲失败: {e}")))?;
 
-        let mut header = [0u8; FRAME_HEADER_LEN];
-        stream
-            .read_exact(&mut header)
-            .map_err(|e| BridgeError::Io(format!("读取节点 '{node_host}' 响应头失败: {e}")))?;
+        let mut reassembler = FrameReassembler::default();
+        let resp_payload = loop {
+            let mut header = [0u8; FRAME_HEADER_LEN];
+            stream
+                .read_exact(&mut header)
+                .map_err(|e| BridgeError::Io(format!("读取节点 '{node_host}' 响应头失败: {e}")))?;
 
-        let resp_stream_type = StreamType::from_u8(header[4])
-            .map_err(|e| BridgeError::Io(format!("无效响应流类型: {e}")))?;
-        let max_resp_bytes = resp_stream_type.max_payload_bytes();
-        let payload_len =
-            u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
-        if payload_len > max_resp_bytes {
-            return Err(BridgeError::Io(format!(
-                "节点响应帧大小 {payload_len} 超出安全上限 {max_resp_bytes}"
-            )));
-        }
+            let resp_stream_type = StreamType::from_u8(header[4])
+                .map_err(|e| BridgeError::Io(format!("无效响应流类型: {e}")))?;
+            let max_resp_bytes = resp_stream_type.max_payload_bytes();
+            let payload_len =
+                u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+            if payload_len > max_resp_bytes {
+                return Err(BridgeError::Io(format!(
+                    "节点响应帧大小 {payload_len} 超出安全上限 {max_resp_bytes}"
+                )));
+            }
 
-        let mut frame_buf = vec![0u8; FRAME_HEADER_LEN + payload_len];
-        frame_buf[..FRAME_HEADER_LEN].copy_from_slice(&header);
-        stream
-            .read_exact(&mut frame_buf[FRAME_HEADER_LEN..])
-            .map_err(|e| BridgeError::Io(format!("读取节点 '{node_host}' 响应体失败: {e}")))?;
+            let mut frame_buf = vec![0u8; FRAME_HEADER_LEN + payload_len];
+            frame_buf[..FRAME_HEADER_LEN].copy_from_slice(&header);
+            stream
+                .read_exact(&mut frame_buf[FRAME_HEADER_LEN..])
+                .map_err(|e| BridgeError::Io(format!("读取节点 '{node_host}' 响应体失败: {e}")))?;
 
-        let (frame, _) = EchoFrameV2::decode(&frame_buf)
-            .map_err(|e| BridgeError::Io(format!("解码节点响应帧失败: {e}")))?;
-        let resp: WireNodeRpcResponse = serde_json::from_slice(&frame.payload)
+            let (frame, _) = EchoFrameV2::decode(&frame_buf)
+                .map_err(|e| BridgeError::Io(format!("解码节点响应帧失败: {e}")))?;
+            if let Some(full) = reassembler
+                .push(frame)
+                .map_err(|e| BridgeError::Io(format!("重组节点分片响应失败: {e}")))?
+            {
+                break full;
+            }
+        };
+        let resp: WireNodeRpcResponse = serde_json::from_slice(&resp_payload)
             .map_err(|e| BridgeError::Io(format!("解析节点 RPC 响应失败: {e}")))?;
 
         if let WireNodeRpcResponse::Error { message } = resp {

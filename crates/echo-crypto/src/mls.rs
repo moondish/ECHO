@@ -67,15 +67,28 @@ pub struct MlsEpochCommit {
     pub committer_sig: HybridDualSignature,
 }
 
+/// Maximum out-of-order skipped message keys retained per leaf within an epoch.
+const MAX_MLS_SKIPPED_PER_LEAF: usize = 128;
+
+/// Per-leaf forward-secret hash ratchet state inside the current epoch (`SecretTree` leaf).
+struct LeafRatchetState {
+    next_generation: u32,
+    chain_secret: SecretBytes32,
+    skipped_keys: HashMap<u32, SecretBytes32>,
+}
+
 /// Local participant state for a `PQ-MLS` encrypted group.
 pub struct PqMlsGroup {
     group_id: String,
     suite: ResolvedSuite,
     epoch: u64,
     local_leaf: u32,
-    epoch_secret: SecretBytes32,
+    /// Dedicated commit-transition secret (never used to derive message keys directly).
+    epoch_commit_secret: SecretBytes32,
     membership_key: SecretBytes32,
     members: HashMap<u32, MlsMemberLeaf>,
+    /// Per-leaf forward-secret hash ratchets providing intra-epoch FS & out-of-order delivery.
+    leaf_ratchets: HashMap<u32, LeafRatchetState>,
     send_generation: u32,
     consumed: HashSet<(u64, u32, u32)>,
 }
@@ -103,6 +116,8 @@ impl PqMlsGroup {
     ) -> Result<Self, CryptoError> {
         let group_id = group_id.into();
         let membership_key = derive_membership_key(&suite, &group_id, 0, &initial_epoch_secret)?;
+        let epoch_commit_secret =
+            derive_commit_secret(&suite, &group_id, 0, &initial_epoch_secret)?;
         let mut members = HashMap::new();
         for m in initial_members {
             members.insert(m.leaf_index, m);
@@ -110,14 +125,17 @@ impl PqMlsGroup {
         if !members.contains_key(&local_leaf) {
             return Err(CryptoError::InvalidArg("local_leaf not in initial_members".into()));
         }
+        let leaf_ratchets =
+            init_leaf_ratchets(&suite, &group_id, 0, &initial_epoch_secret, &members)?;
         Ok(Self {
             group_id,
             suite,
             epoch: 0,
             local_leaf,
-            epoch_secret: initial_epoch_secret,
+            epoch_commit_secret,
             membership_key,
             members,
+            leaf_ratchets,
             send_generation: 0,
             consumed: HashSet::new(),
         })
@@ -176,15 +194,20 @@ impl PqMlsGroup {
             &self.suite,
             &self.group_id,
             new_epoch,
-            &self.epoch_secret,
+            &self.epoch_commit_secret,
             &commit_entropy,
         )?;
+        let new_commit_secret =
+            derive_commit_secret(&self.suite, &self.group_id, new_epoch, &new_secret)?;
         let new_membership_key =
             derive_membership_key(&self.suite, &self.group_id, new_epoch, &new_secret)?;
+        let new_leaf_ratchets =
+            init_leaf_ratchets(&self.suite, &self.group_id, new_epoch, &new_secret, &next_members)?;
         self.members = next_members;
         self.epoch = new_epoch;
-        self.epoch_secret = new_secret;
+        self.epoch_commit_secret = new_commit_secret;
         self.membership_key = new_membership_key;
+        self.leaf_ratchets = new_leaf_ratchets;
         self.send_generation = 0;
         self.consumed.clear();
 
@@ -242,24 +265,36 @@ impl PqMlsGroup {
             &self.suite,
             &self.group_id,
             commit.new_epoch,
-            &self.epoch_secret,
+            &self.epoch_commit_secret,
             &commit.commit_entropy,
         )?;
+        let new_commit_secret =
+            derive_commit_secret(&self.suite, &self.group_id, commit.new_epoch, &new_secret)?;
         let new_membership_key =
             derive_membership_key(&self.suite, &self.group_id, commit.new_epoch, &new_secret)?;
-        self.members.clear();
+        let mut next_members = HashMap::new();
         for m in &commit.updated_members {
-            self.members.insert(m.leaf_index, m.clone());
+            next_members.insert(m.leaf_index, m.clone());
         }
+        let new_leaf_ratchets = init_leaf_ratchets(
+            &self.suite,
+            &self.group_id,
+            commit.new_epoch,
+            &new_secret,
+            &next_members,
+        )?;
+        self.members = next_members;
         self.epoch = commit.new_epoch;
-        self.epoch_secret = new_secret;
+        self.epoch_commit_secret = new_commit_secret;
         self.membership_key = new_membership_key;
+        self.leaf_ratchets = new_leaf_ratchets;
         self.send_generation = 0;
         self.consumed.clear();
         Ok(())
     }
 
-    /// Encrypts and dual-signs a group application message using a one-time `SecretTree` leaf key.
+    /// Encrypts and dual-signs a group application message using a forward-secret per-leaf
+    /// `SecretTree` hash ratchet key (previous chain secret is overwritten and zeroized).
     pub fn encrypt_message(
         &mut self,
         sender_kp: &HybridSigKeypair,
@@ -271,14 +306,23 @@ impl PqMlsGroup {
             .checked_add(1)
             .ok_or_else(|| CryptoError::InvalidArg("MLS send_generation overflow".into()))?;
 
-        let leaf_key = derive_leaf_msg_key(
-            &self.suite,
-            &self.group_id,
-            self.epoch,
-            self.local_leaf,
-            generation,
-            &self.epoch_secret,
-        )?;
+        let (leaf_key, next_chain) = {
+            let ratchet = self
+                .leaf_ratchets
+                .get(&self.local_leaf)
+                .ok_or_else(|| CryptoError::VerifyFailed("missing local leaf ratchet".into()))?;
+            if ratchet.next_generation != generation {
+                return Err(CryptoError::InvalidArg("local leaf generation desync".into()));
+            }
+            step_leaf_chain(
+                &self.suite,
+                &self.group_id,
+                self.epoch,
+                self.local_leaf,
+                generation,
+                &ratchet.chain_secret,
+            )?
+        };
         let aad = format!(
             "ECHO-v2-MLS|{}|{}|{}|{}",
             self.group_id, self.epoch, self.local_leaf, generation
@@ -288,6 +332,10 @@ impl PqMlsGroup {
         let membership_tag = compute_membership_tag(&self.membership_key, aad.as_bytes(), &ciphertext);
         let sig_input = mls_sig_input(aad.as_bytes(), &ciphertext, &membership_tag);
         let sender_sig = hybrid_sig_sign(&self.suite, sender_kp, b"mls-msg", &sig_input)?;
+        if let Some(ratchet) = self.leaf_ratchets.get_mut(&self.local_leaf) {
+            ratchet.chain_secret = next_chain;
+            ratchet.next_generation = next_generation;
+        }
         self.send_generation = next_generation;
 
         Ok(MlsGroupMessage {
@@ -302,7 +350,7 @@ impl PqMlsGroup {
     }
 
     /// Verifies `MembershipTag` (constant-time) + dual signature, checks `O(1)` replay set,
-    /// and decrypts the group message with a one-time `SecretTree` key (zeroized on drop).
+    /// and decrypts the group message with a one-time forward-secret `SecretTree` leaf ratchet key.
     pub fn decrypt_message(&mut self, msg: &MlsGroupMessage) -> Result<Vec<u8>, CryptoError> {
         if msg.group_id != self.group_id || msg.epoch != self.epoch {
             return Err(CryptoError::VerifyFailed("MLS group_id or epoch mismatch".into()));
@@ -332,19 +380,152 @@ impl PqMlsGroup {
         let sig_input = mls_sig_input(aad.as_bytes(), &msg.ciphertext, &msg.membership_tag);
         hybrid_sig_verify(&self.suite, &sender.sig_pk, b"mls-msg", &sig_input, &msg.sender_sig)?;
 
-        // 3. One-time leaf key derivation + AEAD decrypt
-        let leaf_key = derive_leaf_msg_key(
-            &self.suite,
-            &self.group_id,
-            msg.epoch,
-            msg.sender_leaf,
-            msg.generation,
-            &self.epoch_secret,
-        )?;
+        // 3. Tentatively derive one-time forward-secret leaf key WITHOUT mutating ratchet before AEAD passes.
+        let ratchet = self
+            .leaf_ratchets
+            .get(&msg.sender_leaf)
+            .ok_or_else(|| CryptoError::VerifyFailed("missing sender leaf ratchet".into()))?;
+        enum RatchetCommit {
+            ConsumeSkipped(u32),
+            Advance {
+                new_next_gen: u32,
+                new_chain: SecretBytes32,
+                new_skipped: Vec<(u32, SecretBytes32)>,
+            },
+        }
+        let (leaf_key, commit_plan) = if msg.generation < ratchet.next_generation {
+            let Some(k) = ratchet.skipped_keys.get(&msg.generation) else {
+                return Err(CryptoError::ReplayDetected);
+            };
+            (k.clone(), RatchetCommit::ConsumeSkipped(msg.generation))
+        } else {
+            let delta = (msg.generation - ratchet.next_generation) as usize;
+            if delta > MAX_MLS_SKIPPED_PER_LEAF {
+                return Err(CryptoError::VerifyFailed(
+                    "MLS generation jump exceeds bounded skip window".into(),
+                ));
+            }
+            let mut cur_gen = ratchet.next_generation;
+            let mut cur_chain = ratchet.chain_secret.clone();
+            let mut new_skipped = Vec::with_capacity(delta);
+            while cur_gen < msg.generation {
+                let (mk, next_c) = step_leaf_chain(
+                    &self.suite,
+                    &self.group_id,
+                    msg.epoch,
+                    msg.sender_leaf,
+                    cur_gen,
+                    &cur_chain,
+                )?;
+                new_skipped.push((cur_gen, mk));
+                cur_chain = next_c;
+                cur_gen = cur_gen
+                    .checked_add(1)
+                    .ok_or_else(|| CryptoError::InvalidArg("MLS generation overflow".into()))?;
+            }
+            let (mk, next_c) = step_leaf_chain(
+                &self.suite,
+                &self.group_id,
+                msg.epoch,
+                msg.sender_leaf,
+                msg.generation,
+                &cur_chain,
+            )?;
+            let new_next_gen = msg
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| CryptoError::InvalidArg("MLS generation overflow".into()))?;
+            (
+                mk,
+                RatchetCommit::Advance {
+                    new_next_gen,
+                    new_chain: next_c,
+                    new_skipped,
+                },
+            )
+        };
+
         let pt = aead_open(self.suite.aead, self.suite.kdf, &leaf_key, aad.as_bytes(), &msg.ciphertext)?;
+
+        // 4. Commit ratchet advancement strictly AFTER AEAD decryption succeeds.
+        if let Some(ratchet_mut) = self.leaf_ratchets.get_mut(&msg.sender_leaf) {
+            match commit_plan {
+                RatchetCommit::ConsumeSkipped(g) => {
+                    ratchet_mut.skipped_keys.remove(&g);
+                }
+                RatchetCommit::Advance {
+                    new_next_gen,
+                    new_chain,
+                    new_skipped,
+                } => {
+                    ratchet_mut.chain_secret = new_chain;
+                    ratchet_mut.next_generation = new_next_gen;
+                    for (g, k) in new_skipped {
+                        ratchet_mut.skipped_keys.insert(g, k);
+                    }
+                    while ratchet_mut.skipped_keys.len() > MAX_MLS_SKIPPED_PER_LEAF {
+                        if let Some(&oldest) = ratchet_mut.skipped_keys.keys().min() {
+                            ratchet_mut.skipped_keys.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         self.consumed.insert(coord);
         Ok(pt)
     }
+}
+
+fn derive_commit_secret(
+    suite: &ResolvedSuite,
+    group_id: &str,
+    epoch: u64,
+    epoch_secret: &SecretBytes32,
+) -> Result<SecretBytes32, CryptoError> {
+    let info = format!("{group_id}|{epoch}");
+    kdf_derive_32(suite.kdf, "ECHO-v2.2-MLS-COMMIT-SECRET", epoch_secret.as_bytes(), info.as_bytes())
+}
+
+fn init_leaf_ratchets(
+    suite: &ResolvedSuite,
+    group_id: &str,
+    epoch: u64,
+    epoch_secret: &SecretBytes32,
+    members: &HashMap<u32, MlsMemberLeaf>,
+) -> Result<HashMap<u32, LeafRatchetState>, CryptoError> {
+    let mut out = HashMap::with_capacity(members.len());
+    for &leaf in members.keys() {
+        let info = format!("{group_id}|{epoch}|{leaf}");
+        let chain_secret =
+            kdf_derive_32(suite.kdf, "ECHO-v2.2-MLS-LEAF-CHAIN", epoch_secret.as_bytes(), info.as_bytes())?;
+        out.insert(
+            leaf,
+            LeafRatchetState {
+                next_generation: 0,
+                chain_secret,
+                skipped_keys: HashMap::new(),
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn step_leaf_chain(
+    suite: &ResolvedSuite,
+    group_id: &str,
+    epoch: u64,
+    leaf_index: u32,
+    generation: u32,
+    chain_secret: &SecretBytes32,
+) -> Result<(SecretBytes32, SecretBytes32), CryptoError> {
+    let info = format!("{group_id}|{epoch}|{leaf_index}|{generation}");
+    let msg_key =
+        kdf_derive_32(suite.kdf, "ECHO-v2.2-MLS-LEAF-MSG", chain_secret.as_bytes(), info.as_bytes())?;
+    let next_chain =
+        kdf_derive_32(suite.kdf, "ECHO-v2.2-MLS-LEAF-NEXT", chain_secret.as_bytes(), info.as_bytes())?;
+    Ok((msg_key, next_chain))
 }
 
 fn derive_membership_key(
@@ -369,18 +550,6 @@ fn derive_next_epoch_secret(
     ikm[32..].copy_from_slice(commit_entropy);
     let info = format!("{group_id}|{new_epoch}");
     kdf_derive_32(suite.kdf, "ECHO-v2-MLS-EPOCH", &*ikm, info.as_bytes())
-}
-
-fn derive_leaf_msg_key(
-    suite: &ResolvedSuite,
-    group_id: &str,
-    epoch: u64,
-    leaf_index: u32,
-    generation: u32,
-    epoch_secret: &SecretBytes32,
-) -> Result<SecretBytes32, CryptoError> {
-    let info = format!("{group_id}|{epoch}|{leaf_index}|{generation}");
-    kdf_derive_32(suite.kdf, "ECHO-v2-MLS-LEAF-KEY", epoch_secret.as_bytes(), info.as_bytes())
 }
 
 fn compute_membership_tag(membership_key: &SecretBytes32, aad: &[u8], ct: &[u8]) -> [u8; 32] {

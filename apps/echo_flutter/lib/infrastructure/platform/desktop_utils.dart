@@ -107,11 +107,61 @@ abstract final class EchoDesktopUtils {
     return defaultPath;
   }
 
-  /// Reads a PNG image from the system clipboard (Wayland `wl-paste` or X11 `xclip`)
-  /// and saves it to a temporary file ready for `sendAttachment`, or returns `null` if none.
+  /// Reads a PNG image from the system clipboard (Linux Wayland/X11, Windows PowerShell
+  /// `[System.Windows.Forms.Clipboard]::GetImage()`, or macOS `osascript`) and saves it to
+  /// a temporary file ready for `sendAttachment`, or returns `null` if none (`WP-20`).
   static Future<String?> readClipboardImageToTempFile() async {
-    if (!Platform.isLinux) return null;
     try {
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final outPath = '${Directory.systemTemp.path}${Platform.pathSeparator}echo_clipboard_$ts.png';
+      if (Platform.isWindows) {
+        final res = await Process.run(
+          'powershell',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            'Add-Type -AssemblyName System.Windows.Forms; '
+                'Add-Type -AssemblyName System.Drawing; '
+                '\$img = [System.Windows.Forms.Clipboard]::GetImage(); '
+                'if (\$img -ne \$null) { '
+                '\$img.Save(\$env:ECHO_CLIP_OUT, [System.Drawing.Imaging.ImageFormat]::Png); '
+                '\$img.Dispose(); Write-Output "OK" }',
+          ],
+          environment: <String, String>{'ECHO_CLIP_OUT': outPath},
+        );
+        final f = File(outPath);
+        if (res.exitCode == 0 && await f.exists() && await f.length() >= 16) {
+          return outPath;
+        }
+        return null;
+      }
+      if (Platform.isMacOS) {
+        final res = await Process.run('osascript', [
+          '-e',
+          'on run argv',
+          '-e',
+          'set outPath to item 1 of argv',
+          '-e',
+          'set pngData to the clipboard as «class PNGf»',
+          '-e',
+          'set fRef to open for access (POSIX file outPath) with write permission',
+          '-e',
+          'write pngData to fRef',
+          '-e',
+          'close access fRef',
+          '-e',
+          'end run',
+          '--',
+          outPath,
+        ]);
+        final f = File(outPath);
+        if (res.exitCode == 0 && await f.exists() && await f.length() >= 16) {
+          return outPath;
+        }
+        return null;
+      }
+      if (!Platform.isLinux) return null;
       List<int>? bytes;
       if (await _hasCmd('wl-paste')) {
         final typesRes = await Process.run('wl-paste', ['--list-types']);
@@ -143,8 +193,7 @@ abstract final class EchoDesktopUtils {
         }
       }
       if (bytes == null || bytes.length < 16) return null;
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final out = File('${Directory.systemTemp.path}/echo_clipboard_$ts.png');
+      final out = File(outPath);
       await out.writeAsBytes(bytes, flush: true);
       return out.path;
     } on Object {
@@ -152,15 +201,49 @@ abstract final class EchoDesktopUtils {
     }
   }
 
-  /// Sends a native OS desktop notification (Linux `notify-send`).
+  /// Sends a native OS desktop notification (Linux `notify-send`, Windows `NotifyIcon`,
+  /// macOS `osascript` — all untrusted strings passed via env/argv to prevent injection, `WP-20`).
   static Future<void> showDesktopNotification({
     required String title,
     required String body,
   }) async {
-    if (!Platform.isLinux) return;
     try {
-      if (await _hasCmd('notify-send')) {
-        await Process.run('notify-send', ['-a', 'ECHO', title, body]);
+      if (Platform.isLinux) {
+        if (await _hasCmd('notify-send')) {
+          await Process.run('notify-send', ['-a', 'ECHO', title, body]);
+        }
+      } else if (Platform.isWindows) {
+        await Process.run(
+          'powershell',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            'Add-Type -AssemblyName System.Windows.Forms; '
+                '\$n = New-Object System.Windows.Forms.NotifyIcon; '
+                '\$n.Icon = [System.Drawing.SystemIcons]::Information; '
+                '\$n.Visible = \$true; '
+                '\$n.ShowBalloonTip(3500, \$env:ECHO_NOTIF_TITLE, \$env:ECHO_NOTIF_BODY, '
+                '[System.Windows.Forms.ToolTipIcon]::Info); '
+                'Start-Sleep -Milliseconds 3600; \$n.Dispose()',
+          ],
+          environment: <String, String>{
+            'ECHO_NOTIF_TITLE': title,
+            'ECHO_NOTIF_BODY': body,
+          },
+        );
+      } else if (Platform.isMacOS) {
+        await Process.run('osascript', [
+          '-e',
+          'on run argv',
+          '-e',
+          'display notification (item 2 of argv) with title (item 1 of argv)',
+          '-e',
+          'end run',
+          '--',
+          title,
+          body,
+        ]);
       }
     } on Object {
       // Best-effort notification.

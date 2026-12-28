@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-FEATURES="store-sqlite"
+FEATURES="store-sqlite,store-mariadb-redis"
 SKIP_TESTS=0
 OFFLINE_ARGS=()
 
@@ -11,12 +11,12 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/build_server.sh [OPTIONS]
 
-Build ECHO v2.1 echo-server (release) with static checks and tests.
+Build ECHO v2.2 echo-server (release) with static checks and tests.
 
 Options:
-  --sqlite          Build with SQLite WAL persistence tier (default)
-  --mariadb-redis   Build with MariaDB + Redis persistence tier
-  --all-stores      Build with both store-sqlite and store-mariadb-redis
+  --all-stores      Build with both store-sqlite and store-mariadb-redis (default; supports SQLite + real MySQL/MariaDB + Redis)
+  --sqlite          Build with SQLite WAL persistence tier only
+  --mariadb-redis   Build with MySQL/MariaDB + Redis persistence tier only
   --skip-tests      Skip clippy and cargo test for faster incremental builds
   --offline         Pass --offline to cargo (no network access)
   -h, --help        Show this help message

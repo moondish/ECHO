@@ -62,7 +62,7 @@ flowchart LR
 | :--- | :--- |
 | **抗量子端到端加密** | 四维多选题式自由组合（$N$ 路 KEM / $m$ 路全票签名 / $p$ 层洋葱 AEAD / $q$ 路链式 KDF）+ OPAQUE 零知识认证 + 全局 OS CSPRNG |
 | **协议与自适应传输** | QUIC/TLS 1.3 + `EchoFrameV2` 二进制帧（`StreamType 0x06/0x07`）+ 自适应覆盖网路由（直连 / 网状多跳 / 树状 / 混合） |
-| **联邦账号与多设备** | `uid@node_host` 联邦 ID + 三级密钥树 + 24 词 BIP-39 恢复 + 扫码接入 + 多端扇出与远程吊销 |
+| **通用账号与多设备** | `uid@node_host` 通用账号 + 三级密钥树 + 24 词 BIP-39 恢复 + 扫码接入 + 多端扇出与远程吊销 |
 | **服务端双档持久化** | 轻量档 SQLite（WAL 群体提交）与高负载档 MariaDB + Redis（独立无持久化热库），支持在线迁移 |
 | **纯 Flutter 界面与扩展** | Impeller 自绘纯文字 UI + `flutter_miuix` HyperOS 4 液体玻璃可调效果 + 语义化 `.echotheme.json` 主题 + WASM 白名单沙箱模组 |
 
@@ -540,7 +540,7 @@ flowchart TB
 
 ### 5.1 账号标识与三级密钥树
 
-- **全局联邦账号 ID**：`uid@node_host`（如 `8f3k9a2m@echo.example.org`），修复旧版跨节点 `uid` 冲突；客户端支持多账号同时在线与一键切换。
+- **全局通用账号 ID**：`uid@node_host`（如 `8f3k9a2m@echo.example.org`），修复旧版跨节点 `uid` 冲突；客户端支持多账号同时在线与一键切换。
 
 ```mermaid
 flowchart TB

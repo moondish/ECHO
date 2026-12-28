@@ -5,7 +5,9 @@
 //! | Magic (2B: 0xEC 0x4F) | Version (1B: 0x02) | Flags (1B) | StreamType (1B) | PayloadLen (4B BE) | Payload |
 //! ```
 
+use std::collections::HashMap;
 use std::io::Read;
+use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -247,6 +249,193 @@ impl EchoFrameV2 {
     }
 }
 
+/// Wire header size inside a fragmented frame payload (`msg_id: 4B || frag_idx: 2B || total_frags: 2B`).
+pub const FRAGMENT_SUBHEADER_LEN: usize = 8;
+
+/// Hard maximum fragment count for a single logical fragmented message.
+pub const MAX_FRAGMENTS_PER_MESSAGE: usize = 256;
+
+/// Splits a logical payload into `EchoFrameV2` fragments with `FLAG_FRAGMENTED` set (`WP-14`).
+///
+/// Each fragment's payload carries an 8-byte header:
+/// `msg_id (4B BE) || frag_idx (2B BE) || total_frags (2B BE) || chunk_bytes`.
+pub fn fragment_payload(
+    stream_type: StreamType,
+    compression: CompressionAlgo,
+    msg_id: u32,
+    payload: &[u8],
+    max_fragment_payload: usize,
+) -> Result<Vec<EchoFrameV2>, ProtoError> {
+    let stream_limit = stream_type.max_payload_bytes();
+    let eff_limit = max_fragment_payload.min(stream_limit);
+    if eff_limit <= FRAGMENT_SUBHEADER_LEN {
+        return Err(ProtoError::Codec(
+            "max_fragment_payload must exceed 8-byte fragment subheader".into(),
+        ));
+    }
+    let chunk_cap = eff_limit - FRAGMENT_SUBHEADER_LEN;
+    let chunks: Vec<&[u8]> = if payload.is_empty() {
+        vec![&[]]
+    } else {
+        payload.chunks(chunk_cap).collect()
+    };
+    if chunks.len() > MAX_FRAGMENTS_PER_MESSAGE {
+        return Err(ProtoError::FrameTooLarge {
+            actual: payload.len(),
+            limit: chunk_cap * MAX_FRAGMENTS_PER_MESSAGE,
+        });
+    }
+    let total_frags = chunks.len() as u16;
+    let mut frames = Vec::with_capacity(chunks.len());
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let mut buf = BytesMut::with_capacity(FRAGMENT_SUBHEADER_LEN + chunk.len());
+        buf.put_u32(msg_id);
+        buf.put_u16(idx as u16);
+        buf.put_u16(total_frags);
+        buf.put_slice(chunk);
+        frames.push(EchoFrameV2 {
+            stream_type,
+            compression,
+            fragmented: true,
+            payload: buf.freeze(),
+        });
+    }
+    Ok(frames)
+}
+
+#[derive(Debug)]
+struct PendingFragmentedMsg {
+    stream_type: StreamType,
+    total_frags: u16,
+    received: usize,
+    total_bytes: usize,
+    chunks: Vec<Option<Bytes>>,
+    created_at: Instant,
+}
+
+/// Bounded in-memory reassembler for `FLAG_FRAGMENTED` `EchoFrameV2` frames (`WP-14`).
+#[derive(Debug)]
+pub struct FrameReassembler {
+    pending: HashMap<u32, PendingFragmentedMsg>,
+    buffered_bytes: usize,
+    max_pending_messages: usize,
+    max_total_bytes: usize,
+    ttl: Duration,
+}
+
+impl Default for FrameReassembler {
+    fn default() -> Self {
+        Self::new(64, 4 * 1024 * 1024, Duration::from_secs(30))
+    }
+}
+
+impl FrameReassembler {
+    /// Creates a reassembler with explicit memory & TTL limits.
+    pub fn new(max_pending_messages: usize, max_total_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            pending: HashMap::new(),
+            buffered_bytes: 0,
+            max_pending_messages: max_pending_messages.max(1),
+            max_total_bytes: max_total_bytes.max(1024),
+            ttl,
+        }
+    }
+
+    /// Evicts expired incomplete fragmented messages.
+    pub fn purge_expired(&mut self) {
+        let now = Instant::now();
+        let ttl = self.ttl;
+        let mut freed = 0usize;
+        self.pending.retain(|_, msg| {
+            let keep = now.duration_since(msg.created_at) <= ttl;
+            if !keep {
+                freed = freed.saturating_add(msg.total_bytes);
+            }
+            keep
+        });
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(freed);
+    }
+
+    /// Feeds a decoded frame. Non-fragmented frames are returned immediately; fragmented frames
+    /// return `Ok(Some(reassembled_payload))` once all fragments arrive.
+    pub fn push(&mut self, frame: EchoFrameV2) -> Result<Option<Bytes>, ProtoError> {
+        if !frame.fragmented {
+            return Ok(Some(frame.payload));
+        }
+        self.purge_expired();
+        if frame.payload.len() < FRAGMENT_SUBHEADER_LEN {
+            return Err(ProtoError::Codec(
+                "fragmented frame shorter than 8-byte subheader".into(),
+            ));
+        }
+        let b = &frame.payload;
+        let msg_id = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        let frag_idx = u16::from_be_bytes([b[4], b[5]]) as usize;
+        let total_frags = u16::from_be_bytes([b[6], b[7]]) as usize;
+        if total_frags == 0 || total_frags > MAX_FRAGMENTS_PER_MESSAGE || frag_idx >= total_frags {
+            return Err(ProtoError::Codec(format!(
+                "invalid fragment coordinates {frag_idx}/{total_frags}"
+            )));
+        }
+        let chunk = frame.payload.slice(FRAGMENT_SUBHEADER_LEN..);
+        if self.buffered_bytes.saturating_add(chunk.len()) > self.max_total_bytes {
+            return Err(ProtoError::FrameTooLarge {
+                actual: self.buffered_bytes.saturating_add(chunk.len()),
+                limit: self.max_total_bytes,
+            });
+        }
+
+        if !self.pending.contains_key(&msg_id) {
+            if self.pending.len() >= self.max_pending_messages {
+                return Err(ProtoError::Codec("too many concurrent fragmented messages".into()));
+            }
+            self.pending.insert(
+                msg_id,
+                PendingFragmentedMsg {
+                    stream_type: frame.stream_type,
+                    total_frags: total_frags as u16,
+                    received: 0,
+                    total_bytes: 0,
+                    chunks: vec![None; total_frags],
+                    created_at: Instant::now(),
+                },
+            );
+        }
+
+        let Some(entry) = self.pending.get_mut(&msg_id) else {
+            return Err(ProtoError::Codec("fragment entry vanished".into()));
+        };
+        if entry.stream_type != frame.stream_type || entry.total_frags as usize != total_frags {
+            return Err(ProtoError::Codec(
+                "fragment stream_type or total_frags mismatch".into(),
+            ));
+        }
+        if entry.chunks[frag_idx].is_some() {
+            return Err(ProtoError::Codec(format!(
+                "duplicate fragment {frag_idx} for msg_id={msg_id}"
+            )));
+        }
+        self.buffered_bytes = self.buffered_bytes.saturating_add(chunk.len());
+        entry.total_bytes = entry.total_bytes.saturating_add(chunk.len());
+        entry.chunks[frag_idx] = Some(chunk);
+        entry.received += 1;
+
+        if entry.received < total_frags {
+            return Ok(None);
+        }
+
+        let Some(done) = self.pending.remove(&msg_id) else {
+            return Err(ProtoError::Codec("completed fragment entry missing".into()));
+        };
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(done.total_bytes);
+        let mut assembled = BytesMut::with_capacity(done.total_bytes);
+        for part in done.chunks.into_iter().flatten() {
+            assembled.put_slice(&part);
+        }
+        Ok(Some(assembled.freeze()))
+    }
+}
+
 /// Maximum Zstd decoder window log (`2^21 = 2 MiB`) to prevent 128 MiB window-allocation bombs.
 const ZSTD_MAX_WINDOW_LOG: u32 = 21;
 
@@ -401,5 +590,25 @@ mod tests {
             EchoFrameV2::decode(&bad_flags),
             Err(ProtoError::InvalidReservedFlags(0x08))
         ));
+    }
+
+    #[test]
+    fn wp14_fragmented_frames_reassemble_out_of_order_and_reject_duplicates() {
+        let big = vec![0x5Au8; 25_000];
+        let frags = fragment_payload(StreamType::Chat, CompressionAlgo::None, 42, &big, 8192).ok();
+        assert!(frags.is_some());
+        let Some(frags) = frags else { return };
+        assert_eq!(frags.len(), 4);
+        assert!(frags.iter().all(|f| f.fragmented));
+
+        // Reassemble out of order (last, first, third, second).
+        let mut reassembler = FrameReassembler::default();
+        assert_eq!(reassembler.push(frags[3].clone()).ok(), Some(None));
+        // Duplicate fragment rejected.
+        assert!(reassembler.push(frags[3].clone()).is_err());
+        assert_eq!(reassembler.push(frags[0].clone()).ok(), Some(None));
+        assert_eq!(reassembler.push(frags[2].clone()).ok(), Some(None));
+        let done = reassembler.push(frags[1].clone()).ok().flatten();
+        assert_eq!(done.as_deref(), Some(big.as_slice()));
     }
 }

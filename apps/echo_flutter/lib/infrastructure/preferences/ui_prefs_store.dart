@@ -250,6 +250,8 @@ class UiPrefsStore {
   UiPrefsStore({File? customFile}) : _fileOverride = customFile;
 
   final File? _fileOverride;
+  Future<void> _writeChain = Future<void>.value();
+  int _writeSeq = 0;
 
   File _resolveFile() {
     if (_fileOverride != null) return _fileOverride;
@@ -287,13 +289,17 @@ class UiPrefsStore {
     return const UiPreferences();
   }
 
-  /// Persists [prefs] atomically to disk.
-  Future<void> save(UiPreferences prefs) async {
-    final file = _resolveFile();
-    await file.parent.create(recursive: true);
-    final tmp = File('${file.path}.tmp');
-    final encoded = const JsonEncoder.withIndent('  ').convert(prefs.toJson());
-    await tmp.writeAsString(encoded, flush: true);
-    await tmp.rename(file.path);
+  /// Persists [prefs] atomically to disk with serialized unique temp files (eliminates slider write races).
+  Future<void> save(UiPreferences prefs) {
+    final seq = ++_writeSeq;
+    _writeChain = _writeChain.then((_) async {
+      final file = _resolveFile();
+      await file.parent.create(recursive: true);
+      final tmp = File('${file.path}.${DateTime.now().microsecondsSinceEpoch}.$seq.tmp');
+      final encoded = const JsonEncoder.withIndent('  ').convert(prefs.toJson());
+      await tmp.writeAsString(encoded, flush: true);
+      await tmp.rename(file.path);
+    });
+    return _writeChain;
   }
 }

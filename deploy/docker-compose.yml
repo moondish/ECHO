@@ -29,9 +29,11 @@ services:
   # Reconstructible cache, session lookup acceleration, rate limiting, and chan:revocation Pub/Sub.
   redis-cache:
     image: redis:7-alpine
+    environment:
+      REDISCLI_AUTH: ${ECHO_REDIS_PASS}
     command: ["redis-server", "--requirepass", "${ECHO_REDIS_PASS}"]
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${ECHO_REDIS_PASS}", "PING"]
+      test: ["CMD", "redis-cli", "PING"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -39,10 +41,12 @@ services:
     networks:
       - echo-internal
 
-  # Strictly non-persistent ephemeral store for OTP / regticket / OPAQUE KE / QR pairing.
+  # Strictly non-persistent ephemeral store for OTP / regticket / OPAQUE KE / QR pairing / PoW.
   # Persistence MUST remain disabled (--save "" --appendonly no); echo-server refuses startup otherwise.
   redis-ephemeral:
     image: redis:7-alpine
+    environment:
+      REDISCLI_AUTH: ${ECHO_REDIS_PASS}
     command:
       [
         "redis-server",
@@ -54,7 +58,7 @@ services:
         "${ECHO_REDIS_PASS}",
       ]
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${ECHO_REDIS_PASS}", "PING"]
+      test: ["CMD", "redis-cli", "PING"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -63,14 +67,17 @@ services:
       - echo-internal
 
   echo-server:
-    image: echo-server:v2.1
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: echo-server:v2.2
     command: ["--config", "/etc/echo/echo-server.toml", "--bind", "0.0.0.0:7443"]
     environment:
       ECHO_DB_PASS: ${ECHO_DB_PASS}
       ECHO_REDIS_PASS: ${ECHO_REDIS_PASS}
       RUST_LOG: info
     volumes:
-      - ./echo-server.toml.example:/etc/echo/echo-server.toml:ro
+      - ./echo-server.compose.toml:/etc/echo/echo-server.toml:ro
     ports:
       - "7443:7443/tcp"
       - "7443:7443/udp"

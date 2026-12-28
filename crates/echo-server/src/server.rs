@@ -8,6 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use echo_crypto::enclave::{csprng_bytes_32, SecretBytes32};
+use echo_crypto::opaque::{
+    opaque_server_challenge, opaque_server_fake_challenge, opaque_server_verify,
+    OpaqueLoginChallenge, OpaqueLoginFinish, OpaqueLoginStart, OpaqueRegistrationRecord,
+    OpaqueServerState,
+};
 use echo_proto::{
     CompressionAlgo, EchoFrameV2, StreamType, FRAME_HEADER_LEN, MAX_CONTROL_FRAME_BYTES,
 };
@@ -26,9 +32,10 @@ use crate::rendezvous::PublicRendezvousRelay;
 use crate::store::memory_hot::MemoryHotStore;
 use crate::store::sqlite::SqliteStore;
 use crate::store::{
-    current_unix_ms, encode_hex, extract_uid_local_part, hash_session_token,
+    current_unix_ms, encode_hex, extract_uid_local_part, hash_invite_code, hash_session_token,
     AccountBootstrapRequest, AccountRecord, AuthStoreConfig, DeviceRecord, DeviceRevocationRecord,
-    HotStore, OpaqueRecordRow, PreKeyRecord, ServerStore, SessionTokenRecord,
+    FederationConfig, HotStore, InviteCodeRecord, OpaqueRecordRow, PreKeyRecord, ServerStore,
+    SessionTokenRecord, StrangerRequestRecord, WellKnownNodeDescriptor,
 };
 
 /// ALPN protocol identifier for ECHO QUIC TLS 1.3 RPC streams.
@@ -195,6 +202,103 @@ pub enum NodeRpcRequest {
         #[serde(default)]
         now_ms: u64,
     },
+    /// Step 1 of two-step zero-knowledge OPAQUE login (`WP-14`): returns a challenge (or blinded
+    /// anti-enumeration fake challenge for unknown accounts) and stores sealed KE state in `HotStore` (60s TTL).
+    OpaqueLoginStart {
+        /// Account identifier (`uid@node_host`).
+        uid: String,
+        /// Client ephemeral X25519 public key.
+        client_eph_pk: [u8; 32],
+    },
+    /// Step 2 of two-step zero-knowledge OPAQUE login (`WP-14`): verifies client MAC in constant time,
+    /// burns the ephemeral KE state, and optionally issues a fresh session token for `device_id`.
+    OpaqueLoginFinish {
+        /// Ephemeral key-exchange handle returned by `OpaqueLoginStart`.
+        ke_id: String,
+        /// Client zero-knowledge proof.
+        finish: OpaqueLoginFinish,
+        /// Optional device ID to bind `session_token_hash` upon authentication success.
+        #[serde(default)]
+        device_id: Option<String>,
+        /// Optional `BLAKE3(raw_token)` to persist upon authentication success.
+        #[serde(default)]
+        session_token_hash: Option<[u8; 32]>,
+    },
+    /// Redeem an operator-issued registration invite code before `AccountBootstrap` (`WP-15`).
+    RedeemInviteCode {
+        /// Raw invite code provided out-of-band by the node operator.
+        raw_code: String,
+        /// Target UID that will call `AccountBootstrap` within 5 minutes.
+        uid: String,
+    },
+    /// Send an opaque encrypted stranger contact introduction into recipient's `StrangerRequestBox` (`WP-15`).
+    StrangerRequestSend {
+        /// Target recipient UID.
+        recipient_uid: String,
+        /// Sender UID.
+        sender_uid: String,
+        /// Opaque E2EE encrypted intro payload (<= 4 KiB).
+        encrypted_intro: Vec<u8>,
+    },
+    /// Fetch pending stranger requests for the authenticated account owner (`WP-15`).
+    StrangerRequestFetch {
+        /// Recipient UID (must match `session_token` owner).
+        recipient_uid: String,
+        /// Raw session token proving account ownership.
+        session_token: Vec<u8>,
+    },
+    /// Accept or reject (delete) a pending stranger request (`WP-15`).
+    StrangerRequestDecision {
+        /// Recipient UID (must match `session_token` owner).
+        recipient_uid: String,
+        /// Target request ID.
+        request_id: String,
+        /// `true` = accepted, `false` = rejected (either deletes pending box entry).
+        accept: bool,
+        /// Raw session token proving account ownership.
+        session_token: Vec<u8>,
+    },
+    /// Upload an encrypted QR pairing transfer bundle into ephemeral `HotStore` (`pair:*`, 120s TTL, <= 512 KiB, `WP-18`).
+    QrPairingPost {
+        /// Ephemeral pairing token (`BLAKE3("ECHO-v2.2-PAIR|" || pair_id)`).
+        pair_token: [u8; 32],
+        /// Encrypted `QrPairingTransfer` envelope bytes.
+        payload: Vec<u8>,
+    },
+    /// Take and immediately destroy an ephemeral QR pairing transfer bundle (`WP-18`).
+    QrPairingTake {
+        /// Ephemeral pairing token.
+        pair_token: [u8; 32],
+    },
+    /// Fetch `.well-known/echo-node` discovery descriptor (`WP-17`).
+    FetchWellKnownNode,
+    /// S2S federated account directory lookup (`WP-17`).
+    FederatedFetchAccount {
+        /// Calling node's canonical domain name.
+        origin_domain: String,
+        /// Target user ID hosted on this node.
+        target_uid: String,
+    },
+    /// S2S federated componentized PreKey fetch (`WP-17`).
+    FederatedFetchComponentPreKeys {
+        /// Calling node's canonical domain name.
+        origin_domain: String,
+        /// Target device ID hosted on this node.
+        device_id: String,
+        /// Multi-select algorithm IDs to fetch.
+        alg_ids: Vec<u32>,
+    },
+    /// S2S federated sealed-sender offline mailbox delivery (`WP-17`).
+    FederatedMailboxDeliver {
+        /// Calling node's canonical domain name.
+        origin_domain: String,
+        /// Recipient sub-queue identifier.
+        queue_id: Vec<u8>,
+        /// 32-byte blinded capability token.
+        capability_token: [u8; 32],
+        /// Opaque E2EE ciphertext.
+        outer_ciphertext: Vec<u8>,
+    },
 }
 
 /// Wire RPC response carried inside `EchoFrameV2::payload`.
@@ -267,6 +371,30 @@ pub enum NodeRpcResponse {
         /// Owning device ID if valid.
         device_id: Option<String>,
     },
+    /// Step 1 OPAQUE login challenge response (`WP-14`).
+    OpaqueChallengeIssued {
+        /// Single-use ephemeral KE state handle (60s TTL in `HotStore`).
+        ke_id: String,
+        /// Real or blinded anti-enumeration challenge.
+        challenge: OpaqueLoginChallenge,
+    },
+    /// Step 2 OPAQUE login authenticated response (`WP-14`).
+    OpaqueLoginAuthenticated {
+        /// Canonical authenticated account UID.
+        uid: String,
+    },
+    /// Pending opaque stranger contact requests (`WP-15`).
+    StrangerRequests {
+        /// Queued stranger introductions awaiting owner decision.
+        items: Vec<StrangerRequestRecord>,
+    },
+    /// Consumed ephemeral QR pairing transfer bundle (`WP-18`).
+    QrPairingBundle {
+        /// Encrypted transfer payload if available (`None` if not yet uploaded or already consumed).
+        payload: Option<Vec<u8>>,
+    },
+    /// Public `.well-known/echo-node` discovery descriptor (`WP-17`).
+    WellKnownNode(WellKnownNodeDescriptor),
     /// Error response.
     Error {
         /// Human-readable error detail.
@@ -289,6 +417,16 @@ pub struct NodeServerState {
     pub queue_notifiers: std::sync::Mutex<HashMap<Vec<u8>, Arc<Notify>>>,
     /// Operator-configurable Proof-of-Work challenge issuer & single-use verifier.
     pub pow: PowChallengeEngine,
+    /// Auth policy snapshot (e.g. `require_invite_code`).
+    pub auth_config: AuthStoreConfig,
+    /// Cross-node S2S federation policy (`WP-17`).
+    pub federation: FederationConfig,
+    /// Per-node ephemeral 32-byte key sealing OPAQUE KE state into `HotStore` (`WP-14`).
+    pub opaque_ke_key: SecretBytes32,
+    /// Operator invite codes keyed by `hash_invite_code(raw)` (`WP-15`).
+    pub invite_codes: std::sync::Mutex<HashMap<[u8; 32], InviteCodeRecord>>,
+    /// Persistent-style `StrangerRequestBox` keyed by `recipient_uid` (`WP-15`).
+    pub stranger_box: std::sync::Mutex<HashMap<String, Vec<StrangerRequestRecord>>>,
 }
 
 impl NodeServerState {
@@ -317,14 +455,78 @@ impl NodeServerState {
         hot: Arc<dyn HotStore>,
         auth_config: AuthStoreConfig,
     ) -> Arc<Self> {
+        Self::with_full_config(
+            public_rendezvous_only,
+            store,
+            hot,
+            auth_config,
+            FederationConfig::default(),
+        )
+    }
+
+    /// Creates a new shared server state with explicit cold/hot stores, auth config, and S2S
+    /// [`FederationConfig`] (`WP-17`).
+    pub fn with_full_config(
+        public_rendezvous_only: bool,
+        store: Arc<dyn ServerStore>,
+        hot: Arc<dyn HotStore>,
+        auth_config: AuthStoreConfig,
+        federation: FederationConfig,
+    ) -> Arc<Self> {
+        let opaque_ke_key = csprng_bytes_32().unwrap_or_else(|_| SecretBytes32([0x5Au8; 32]));
         Arc::new(Self {
             public_rendezvous_only,
             store,
             hot,
             rendezvous: Mutex::new(PublicRendezvousRelay::default()),
             queue_notifiers: std::sync::Mutex::new(HashMap::new()),
-            pow: PowChallengeEngine::new(auth_config),
+            pow: PowChallengeEngine::new(auth_config.clone()),
+            auth_config,
+            federation,
+            opaque_ke_key,
+            invite_codes: std::sync::Mutex::new(HashMap::new()),
+            stranger_box: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Issues an operator registration invite code (returns raw code string; stores ONLY its BLAKE3 hash).
+    pub fn create_invite_code(
+        &self,
+        label: impl Into<String>,
+        max_uses: u32,
+        ttl_ms: Option<u64>,
+    ) -> Result<String, ServerError> {
+        let raw_bytes = csprng_bytes_32()?;
+        let raw_code = format!("ECHO-INV-{}", &encode_hex(raw_bytes.as_bytes())[..24]);
+        let now = current_unix_ms();
+        let rec = InviteCodeRecord {
+            code_hash: hash_invite_code(&raw_code),
+            label: label.into(),
+            max_uses: max_uses.max(1),
+            uses: 0,
+            revoked: false,
+            created_at: now,
+            expires_at: ttl_ms.map(|d| now.saturating_add(d)),
+        };
+        let Ok(mut map) = self.invite_codes.lock() else {
+            return Err(ServerError::Storage("invite_codes lock poisoned".into()));
+        };
+        map.insert(rec.code_hash, rec);
+        Ok(raw_code)
+    }
+
+    /// Revokes an existing invite code by its raw code string.
+    pub fn revoke_invite_code(&self, raw_code: &str) -> Result<bool, ServerError> {
+        let h = hash_invite_code(raw_code);
+        let Ok(mut map) = self.invite_codes.lock() else {
+            return Err(ServerError::Storage("invite_codes lock poisoned".into()));
+        };
+        if let Some(rec) = map.get_mut(&h) {
+            rec.revoked = true;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn notifier_for_queue(&self, queue_id: &[u8]) -> Arc<Notify> {
@@ -929,6 +1131,21 @@ pub async fn dispatch_rpc(req: NodeRpcRequest, state: &NodeServerState) -> NodeR
                             message: e.to_string(),
                         };
                     }
+                    if state.auth_config.require_invite_code {
+                        let ticket_key = format!("invticket:{uid}");
+                        match state.hot.take_ephemeral(&ticket_key) {
+                            Ok(Some(_)) => {}
+                            _ => {
+                                return NodeRpcResponse::Error {
+                                    message: ServerError::Unauthorized(
+                                        "registration requires redeeming a valid operator invite code first"
+                                            .into(),
+                                    )
+                                    .to_string(),
+                                };
+                            }
+                        }
+                    }
                     if let Err(e) = state.store.register_account_bootstrap(*req) {
                         return NodeRpcResponse::Error {
                             message: e.to_string(),
@@ -1145,6 +1362,427 @@ pub async fn dispatch_rpc(req: NodeRpcRequest, state: &NodeServerState) -> NodeR
                     // Enforce server clock floor so `now_ms: 0` can NEVER bypass token expiration.
                     let effective_now_ms = now_ms.max(current_unix_ms());
                     verify_session_token_cache_aside(state, &token_hash, effective_now_ms)
+                }
+                NodeRpcRequest::OpaqueLoginStart { uid, client_eph_pk } => {
+                    if let Err(e) = check_rpc_rate_limit(state, "opaque_start", &uid, 20, 60) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    let start = OpaqueLoginStart {
+                        account_id: uid.clone(),
+                        client_eph_pk,
+                    };
+                    let resolved = resolve_account_strict_case(state, &uid).ok().flatten();
+                    let ke_pair = if let Some(acc) = resolved {
+                        let opaque_row = state.store.get_opaque_record(&acc.uid).ok().flatten();
+                        if let Some(row) = opaque_row {
+                            match serde_json::from_slice::<OpaqueRegistrationRecord>(&row.registration_record) {
+                                Ok(rec) => opaque_server_challenge(&rec, &OpaqueLoginStart {
+                                    account_id: acc.uid.clone(),
+                                    client_eph_pk,
+                                }),
+                                Err(_) => opaque_server_fake_challenge(&state.opaque_ke_key, &start),
+                            }
+                        } else {
+                            opaque_server_fake_challenge(&state.opaque_ke_key, &start)
+                        }
+                    } else {
+                        opaque_server_fake_challenge(&state.opaque_ke_key, &start)
+                    };
+                    let (server_state, challenge) = match ke_pair {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return NodeRpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    };
+                    let Ok(ke_rand) = csprng_bytes_32() else {
+                        return NodeRpcResponse::Error {
+                            message: "CSPRNG failure generating OPAQUE ke_id".into(),
+                        };
+                    };
+                    let ke_id = encode_hex(ke_rand.as_bytes());
+                    let sealed = match server_state.seal_for_hot_store(&state.opaque_ke_key) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return NodeRpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    };
+                    // Store sealed KE state in ephemeral HotStore with strict 60s TTL.
+                    if let Err(e) = state
+                        .hot
+                        .set_ephemeral(&format!("opaque_ke:{ke_id}"), sealed, 60)
+                    {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    NodeRpcResponse::OpaqueChallengeIssued { ke_id, challenge }
+                }
+                NodeRpcRequest::OpaqueLoginFinish {
+                    ke_id,
+                    finish,
+                    device_id,
+                    session_token_hash,
+                } => {
+                    if let Err(e) = check_rpc_rate_limit(state, "opaque_finish", &ke_id, 10, 60) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    let sealed = match state.hot.take_ephemeral(&format!("opaque_ke:{ke_id}")) {
+                        Ok(Some(b)) => b,
+                        Ok(None) => {
+                            return NodeRpcResponse::Error {
+                                message: ServerError::Unauthorized(
+                                    "OPAQUE login challenge expired or already used".into(),
+                                )
+                                .to_string(),
+                            };
+                        }
+                        Err(e) => {
+                            return NodeRpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    };
+                    let server_state =
+                        match OpaqueServerState::open_from_hot_store(&state.opaque_ke_key, &sealed) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                return NodeRpcResponse::Error {
+                                    message: e.to_string(),
+                                };
+                            }
+                        };
+                    let verified_uid = server_state.account_id().to_owned();
+                    if let Err(e) = opaque_server_verify(server_state, &finish) {
+                        return NodeRpcResponse::Error {
+                            message: ServerError::Unauthorized(e.to_string()).to_string(),
+                        };
+                    }
+                    if let (Some(dev_id), Some(tok_hash)) = (device_id, session_token_hash) {
+                        let devices = state.store.list_devices(&verified_uid).unwrap_or_default();
+                        if devices.iter().any(|d| d.device_id == dev_id) {
+                            let _ = state.store.store_session_token_hash(SessionTokenRecord {
+                                token_hash: tok_hash,
+                                device_id: dev_id,
+                                expires_at: current_unix_ms().saturating_add(DEFAULT_MAILBOX_TTL_MS),
+                            });
+                        }
+                    }
+                    NodeRpcResponse::OpaqueLoginAuthenticated { uid: verified_uid }
+                }
+                NodeRpcRequest::RedeemInviteCode { raw_code, uid } => {
+                    if let Err(e) = check_rpc_rate_limit(state, "invite_redeem", &uid, 10, 60) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    let code_hash = hash_invite_code(&raw_code);
+                    let now = current_unix_ms();
+                    let redeemed = {
+                        let Ok(mut map) = state.invite_codes.lock() else {
+                            return NodeRpcResponse::Error {
+                                message: "invite store unavailable".into(),
+                            };
+                        };
+                        match map.get_mut(&code_hash) {
+                            Some(rec)
+                                if !rec.revoked
+                                    && rec.uses < rec.max_uses
+                                    && rec.expires_at.is_none_or(|exp| exp >= now) =>
+                            {
+                                rec.uses = rec.uses.saturating_add(1);
+                                Ok(())
+                            }
+                            _ => Err(ServerError::Unauthorized(
+                                "invite code is invalid, revoked, expired, or exhausted".into(),
+                            )),
+                        }
+                    };
+                    if let Err(e) = redeemed {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    if let Err(e) = state
+                        .hot
+                        .set_ephemeral(&format!("invticket:{uid}"), vec![1], 300)
+                    {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    NodeRpcResponse::Ok
+                }
+                NodeRpcRequest::StrangerRequestSend {
+                    recipient_uid,
+                    sender_uid,
+                    encrypted_intro,
+                } => {
+                    if encrypted_intro.is_empty() || encrypted_intro.len() > 4096 {
+                        return NodeRpcResponse::Error {
+                            message: ServerError::InvalidRequest(
+                                "stranger intro must be 1..=4096 bytes".into(),
+                            )
+                            .to_string(),
+                        };
+                    }
+                    if let Err(e) = check_rpc_rate_limit(state, "stranger_send", &sender_uid, 10, 60) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    let now = current_unix_ms();
+                    let Ok(id_bytes) = csprng_bytes_32() else {
+                        return NodeRpcResponse::Error {
+                            message: "CSPRNG failure".into(),
+                        };
+                    };
+                    let rec = StrangerRequestRecord {
+                        request_id: encode_hex(&id_bytes.as_bytes()[..16]),
+                        recipient_uid: recipient_uid.clone(),
+                        sender_uid,
+                        encrypted_intro,
+                        created_at: now,
+                        expires_at: now.saturating_add(7 * 24 * 60 * 60 * 1000),
+                    };
+                    let Ok(mut box_map) = state.stranger_box.lock() else {
+                        return NodeRpcResponse::Error {
+                            message: "stranger box lock poisoned".into(),
+                        };
+                    };
+                    let list = box_map.entry(recipient_uid).or_default();
+                    list.retain(|r| r.expires_at >= now);
+                    if list.len() >= 100 {
+                        return NodeRpcResponse::Error {
+                            message: ServerError::QuotaExceeded(
+                                "recipient stranger request box is full".into(),
+                            )
+                            .to_string(),
+                        };
+                    }
+                    list.push(rec);
+                    NodeRpcResponse::Ok
+                }
+                NodeRpcRequest::StrangerRequestFetch {
+                    recipient_uid,
+                    session_token,
+                } => {
+                    let (owner_uid, _) = match authenticate_session_owner(state, Some(session_token)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return NodeRpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    };
+                    if owner_uid != recipient_uid {
+                        return NodeRpcResponse::Error {
+                            message: ServerError::Unauthorized(
+                                "cannot read another account's stranger requests".into(),
+                            )
+                            .to_string(),
+                        };
+                    }
+                    let now = current_unix_ms();
+                    let Ok(mut box_map) = state.stranger_box.lock() else {
+                        return NodeRpcResponse::Error {
+                            message: "stranger box lock poisoned".into(),
+                        };
+                    };
+                    let items = box_map
+                        .get_mut(&recipient_uid)
+                        .map(|list| {
+                            list.retain(|r| r.expires_at >= now);
+                            list.clone()
+                        })
+                        .unwrap_or_default();
+                    NodeRpcResponse::StrangerRequests { items }
+                }
+                NodeRpcRequest::StrangerRequestDecision {
+                    recipient_uid,
+                    request_id,
+                    accept: _,
+                    session_token,
+                } => {
+                    let (owner_uid, _) = match authenticate_session_owner(state, Some(session_token)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return NodeRpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    };
+                    if owner_uid != recipient_uid {
+                        return NodeRpcResponse::Error {
+                            message: ServerError::Unauthorized(
+                                "cannot modify another account's stranger requests".into(),
+                            )
+                            .to_string(),
+                        };
+                    }
+                    if let Ok(mut box_map) = state.stranger_box.lock() {
+                        if let Some(list) = box_map.get_mut(&recipient_uid) {
+                            list.retain(|r| r.request_id != request_id);
+                        }
+                    }
+                    NodeRpcResponse::Ok
+                }
+                NodeRpcRequest::QrPairingPost {
+                    pair_token,
+                    payload,
+                } => {
+                    if payload.is_empty() || payload.len() > 512 * 1024 {
+                        return NodeRpcResponse::Error {
+                            message: ServerError::InvalidRequest(
+                                "QR pairing bundle must be 1..=524288 bytes".into(),
+                            )
+                            .to_string(),
+                        };
+                    }
+                    let key = format!("pair:{}", encode_hex(&pair_token));
+                    if let Err(e) = state.hot.set_ephemeral(&key, payload, 120) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    NodeRpcResponse::Ok
+                }
+                NodeRpcRequest::QrPairingTake { pair_token } => {
+                    let key = format!("pair:{}", encode_hex(&pair_token));
+                    match state.hot.take_ephemeral(&key) {
+                        Ok(payload) => NodeRpcResponse::QrPairingBundle { payload },
+                        Err(e) => NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                NodeRpcRequest::FetchWellKnownNode => {
+                    NodeRpcResponse::WellKnownNode(WellKnownNodeDescriptor {
+                        node_host: state.federation.node_host.clone(),
+                        protocol_version: "2.2".to_owned(),
+                        federation_enabled: state.federation.enabled,
+                        require_invite_code: state.auth_config.require_invite_code,
+                        registration_pow_bits: if state.auth_config.registration_pow == "off" {
+                            None
+                        } else {
+                            Some(state.auth_config.effective_registration_pow_bits())
+                        },
+                    })
+                }
+                NodeRpcRequest::FederatedFetchAccount {
+                    origin_domain,
+                    target_uid,
+                } => {
+                    if let Err(e) = state.federation.check_domain_allowed(&origin_domain) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    if let Err(e) = check_rpc_rate_limit(
+                        state,
+                        "s2s_acct",
+                        &origin_domain,
+                        state.federation.max_s2s_rps.max(1),
+                        1,
+                    ) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    let account = match resolve_account_strict_case(state, &target_uid) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return NodeRpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    };
+                    let canonical = account.as_ref().map(|a| a.uid.as_str()).unwrap_or(&target_uid);
+                    let devices = state.store.list_devices(canonical).unwrap_or_default();
+                    NodeRpcResponse::AccountInfo {
+                        account,
+                        opaque_record: None,
+                        devices,
+                    }
+                }
+                NodeRpcRequest::FederatedFetchComponentPreKeys {
+                    origin_domain,
+                    device_id,
+                    alg_ids,
+                } => {
+                    if let Err(e) = state.federation.check_domain_allowed(&origin_domain) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    if alg_ids.len() > 32 {
+                        return NodeRpcResponse::Error {
+                            message: ServerError::InvalidRequest("too many alg_ids".into())
+                                .to_string(),
+                        };
+                    }
+                    if let Err(e) = check_rpc_rate_limit(
+                        state,
+                        "s2s_pk",
+                        &origin_domain,
+                        state.federation.max_s2s_rps.max(1),
+                        1,
+                    ) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    match state.store.fetch_component_prekeys(&device_id, &alg_ids) {
+                        Ok(prekeys) => NodeRpcResponse::ComponentPreKeys { prekeys },
+                        Err(e) => NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                NodeRpcRequest::FederatedMailboxDeliver {
+                    origin_domain,
+                    queue_id,
+                    capability_token,
+                    outer_ciphertext,
+                } => {
+                    if let Err(e) = state.federation.check_domain_allowed(&origin_domain) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    if let Err(e) = check_rpc_rate_limit(
+                        state,
+                        "s2s_deliver",
+                        &origin_domain,
+                        state.federation.max_s2s_rps.max(1),
+                        1,
+                    ) {
+                        return NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    let expire_at = current_unix_ms().saturating_add(DEFAULT_MAILBOX_TTL_MS);
+                    match state.store.mailbox_deliver_idempotent(
+                        &queue_id,
+                        &capability_token,
+                        outer_ciphertext,
+                        expire_at,
+                    ) {
+                        Ok(mailbox_seq) => {
+                            state.notify_queue(&queue_id);
+                            NodeRpcResponse::Delivered { mailbox_seq }
+                        }
+                        Err(e) => NodeRpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
                 }
                 NodeRpcRequest::Ping { .. }
                 | NodeRpcRequest::RendezvousPost { .. }

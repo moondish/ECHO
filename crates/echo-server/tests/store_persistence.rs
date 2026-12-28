@@ -1079,6 +1079,7 @@ pow_difficulty_bits = 12
         pow_difficulty_bits: 12,
         registration_pow_bits: Some(10),
         login_pow_bits: Some(8),
+        require_invite_code: false,
     };
     let state_on = NodeServerState::with_stores_and_auth(
         false,
@@ -1274,6 +1275,7 @@ pow_difficulty_bits = 12
         pow_difficulty_bits: 18,
         registration_pow_bits: None,
         login_pow_bits: None,
+        require_invite_code: false,
     };
     let state_off = NodeServerState::with_stores_and_auth(
         false,
@@ -1340,6 +1342,7 @@ async fn wp12b_mailbox_ownership_clock_floor_and_expiry_purge() -> TestResult {
         pow_difficulty_bits: 0,
         registration_pow_bits: None,
         login_pow_bits: None,
+        require_invite_code: false,
     };
     let store: Arc<dyn ServerStore> = Arc::new(SqliteStore::open_in_memory()?);
     let hot: Arc<dyn HotStore> = Arc::new(MemoryHotStore::new());

@@ -89,6 +89,7 @@ message RouteUpdateEntry {
   uint32 seqno = 2;
   uint32 metric = 3;
   string router_id = 4;
+  uint32 hop_count = 5;
 }
 
 message RouteUpdate {

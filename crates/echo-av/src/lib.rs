@@ -6,7 +6,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
@@ -17,12 +16,15 @@ use echo_ffi_abi::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Maximum concurrent call handle slots in the FFI registry.
+const MAX_CALL_SLOTS: usize = 256;
 
 /// Capability bitmask exported by `libecho_av`:
-/// - bit 0: SFrame per-frame E2EE (`XChaCha20-Poly1305`)
+/// - bit 0: SFrame per-frame E2EE (`XChaCha20-Poly1305` with 128-bit sliding replay window)
 /// - bit 1: Opus audio / VP9 & AV1 video profile negotiation
-/// - bit 2: 4-Emoji call verification SAS
+/// - bit 2: 4-Emoji / 36-bit 6-Word call verification SAS & key epoch rotation
 pub const AV_CAPABILITIES: u64 = 0b0111;
 
 const CALL_SAS_EMOJIS: [&str; 16] = [
@@ -33,6 +35,17 @@ const CALL_SAS_EMOJIS: [&str; 16] = [
 const CALL_SAS_WORDS: [&str; 16] = [
     "ORBIT", "PULSE", "PRISM", "AEGIS", "CEDAR", "QUARTZ", "ZENITH", "SIGNAL",
     "DELTA", "EMBER", "FLINT", "HAVEN", "KINETIC", "NEXUS", "VECTOR", "VORTEX",
+];
+
+const CALL_SAS_WORDS_64: [&str; 64] = [
+    "ALPHA", "AMBER", "ANCHOR", "APEX", "ARBOR", "ATLAS", "AURORA", "BEACON",
+    "BIRCH", "BLAZE", "CEDAR", "CIPHER", "CLOUD", "COBALT", "COMET", "CORAL",
+    "CREST", "DELTA", "DRIFT", "EMBER", "FALCON", "FJORD", "FLINT", "FOREST",
+    "FROST", "GAMMA", "GLACIER", "GRANITE", "HARBOR", "HAVEN", "HELIX", "HORIZON",
+    "INDIGO", "IVORY", "JADE", "KINETIC", "LAGOON", "LANTERN", "LOTUS", "LUNAR",
+    "MAPLE", "MATRIX", "MEADOW", "METEOR", "NEBULA", "NEXUS", "NOVA", "OASIS",
+    "OBSIDIAN", "ONYX", "ORBIT", "OSPREY", "PEBBLE", "PHOENIX", "PRISM", "PULSE",
+    "QUARTZ", "RAPID", "RIDGE", "RIVER", "SIGNAL", "SOLAR", "VECTOR", "ZENITH",
 ];
 
 /// Errors returned by `echo-av`.
@@ -95,7 +108,8 @@ pub struct SFramePacket {
     pub ciphertext: Vec<u8>,
 }
 
-/// Active `SFrame` end-to-end encrypted call media context.
+/// Active `SFrame` end-to-end encrypted call media context with bounded 128-bit sliding
+/// replay window and explicit forward-secret `key_epoch` rotation (`WP-13A`/`WP-19`).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SFrameCallContext {
     #[zeroize(skip)]
@@ -106,7 +120,11 @@ pub struct SFrameCallContext {
     #[zeroize(skip)]
     send_counter: u64,
     #[zeroize(skip)]
-    seen_counters: HashSet<(u32, u64)>,
+    recv_epoch: u32,
+    #[zeroize(skip)]
+    max_recv_counter: Option<u64>,
+    #[zeroize(skip)]
+    replay_window_bits: u128,
 }
 
 impl fmt::Debug for SFrameCallContext {
@@ -127,8 +145,34 @@ impl SFrameCallContext {
             base_key,
             key_epoch: 0,
             send_counter: 0,
-            seen_counters: HashSet::new(),
+            recv_epoch: 0,
+            max_recv_counter: None,
+            replay_window_bits: 0,
         }
+    }
+
+    /// Returns the current media key epoch.
+    #[inline]
+    pub fn key_epoch(&self) -> u32 {
+        self.key_epoch
+    }
+
+    /// Advances `key_epoch` with forward-secret key derivation and resets `send_counter`.
+    pub fn rotate_key_epoch(&mut self) -> Result<u32, AvError> {
+        let next_epoch = self
+            .key_epoch
+            .checked_add(1)
+            .ok_or_else(|| AvError::InvalidArg("sframe key_epoch overflow".into()))?;
+        let mut h = blake3::Hasher::new_keyed(&self.base_key);
+        h.update(b"ECHO-v2.2-SFRAME-EPOCH-RATCHET");
+        h.update(self.call_id.as_bytes());
+        h.update(&next_epoch.to_be_bytes());
+        let mut next_key = Zeroizing::new([0u8; 32]);
+        next_key.copy_from_slice(h.finalize().as_bytes());
+        self.base_key = *next_key;
+        self.key_epoch = next_epoch;
+        self.send_counter = 0;
+        Ok(next_epoch)
     }
 
     /// Computes the deterministic Telegram-style 4-Emoji call security verification code.
@@ -161,18 +205,38 @@ impl SFrameCallContext {
         ]
     }
 
+    /// Computes a deterministic 36-bit 6-word SAS code (`64^6 = 2^36`).
+    pub fn sas_words_6(&self) -> [&'static str; 6] {
+        let mut h = blake3::Hasher::new_keyed(&self.base_key);
+        h.update(b"ECHO-v2.2-CALL-SAS-36BIT");
+        h.update(self.call_id.as_bytes());
+        let d = h.finalize();
+        let b = d.as_bytes();
+        [
+            CALL_SAS_WORDS_64[(b[0] & 0x3F) as usize],
+            CALL_SAS_WORDS_64[(b[1] & 0x3F) as usize],
+            CALL_SAS_WORDS_64[(b[2] & 0x3F) as usize],
+            CALL_SAS_WORDS_64[(b[3] & 0x3F) as usize],
+            CALL_SAS_WORDS_64[(b[4] & 0x3F) as usize],
+            CALL_SAS_WORDS_64[(b[5] & 0x3F) as usize],
+        ]
+    }
+
     /// Encrypts a single encoded audio/video media frame with `SFrame` AEAD.
     pub fn seal_frame(&mut self, media_frame: &[u8]) -> Result<SFramePacket, AvError> {
         let counter = self.send_counter;
-        self.send_counter = self.send_counter.saturating_add(1);
+        let next_counter = self
+            .send_counter
+            .checked_add(1)
+            .ok_or_else(|| AvError::InvalidArg("sframe frame_counter overflow".into()))?;
 
         let (key, nonce) = self.derive_frame_key_nonce(self.key_epoch, counter);
         let aad = format!("ECHO-v2-SFRAME|{}|{}|{}", self.call_id, self.key_epoch, counter);
-        let cipher = XChaCha20Poly1305::new_from_slice(&key)
+        let cipher = XChaCha20Poly1305::new_from_slice(&*key)
             .map_err(|_| AvError::InvalidArg("invalid sframe key".into()))?;
         let ciphertext = cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                XNonce::from_slice(&*nonce),
                 Payload {
                     msg: media_frame,
                     aad: aad.as_bytes(),
@@ -180,6 +244,7 @@ impl SFrameCallContext {
             )
             .map_err(|_| AvError::VerifyFailed)?;
 
+        self.send_counter = next_counter;
         Ok(SFramePacket {
             key_epoch: self.key_epoch,
             frame_counter: counter,
@@ -187,11 +252,21 @@ impl SFrameCallContext {
         })
     }
 
-    /// Decrypts and replay-checks a received [`SFramePacket`].
+    /// Decrypts and replay-checks a received [`SFramePacket`] using a bounded 128-bit sliding
+    /// replay window (mutating window state ONLY after AEAD authentication succeeds).
     pub fn open_frame(&mut self, pkt: &SFramePacket) -> Result<Vec<u8>, AvError> {
-        let coord = (pkt.key_epoch, pkt.frame_counter);
-        if self.seen_counters.contains(&coord) {
+        if pkt.key_epoch < self.recv_epoch {
             return Err(AvError::ReplayDetected);
+        }
+        if pkt.key_epoch == self.recv_epoch {
+            if let Some(max_c) = self.max_recv_counter {
+                if pkt.frame_counter <= max_c {
+                    let delta = max_c - pkt.frame_counter;
+                    if delta >= 128 || (self.replay_window_bits & (1u128 << delta)) != 0 {
+                        return Err(AvError::ReplayDetected);
+                    }
+                }
+            }
         }
 
         let (key, nonce) = self.derive_frame_key_nonce(pkt.key_epoch, pkt.frame_counter);
@@ -199,11 +274,11 @@ impl SFrameCallContext {
             "ECHO-v2-SFRAME|{}|{}|{}",
             self.call_id, pkt.key_epoch, pkt.frame_counter
         );
-        let cipher = XChaCha20Poly1305::new_from_slice(&key)
+        let cipher = XChaCha20Poly1305::new_from_slice(&*key)
             .map_err(|_| AvError::InvalidArg("invalid sframe key".into()))?;
         let pt = cipher
             .decrypt(
-                XNonce::from_slice(&nonce),
+                XNonce::from_slice(&*nonce),
                 Payload {
                     msg: &pkt.ciphertext,
                     aad: aad.as_bytes(),
@@ -211,20 +286,49 @@ impl SFrameCallContext {
             )
             .map_err(|_| AvError::VerifyFailed)?;
 
-        self.seen_counters.insert(coord);
+        // Update bounded 128-bit sliding replay window strictly AFTER AEAD succeeds.
+        if pkt.key_epoch > self.recv_epoch {
+            self.recv_epoch = pkt.key_epoch;
+            self.max_recv_counter = Some(pkt.frame_counter);
+            self.replay_window_bits = 1u128;
+        } else {
+            match self.max_recv_counter {
+                None => {
+                    self.max_recv_counter = Some(pkt.frame_counter);
+                    self.replay_window_bits = 1u128;
+                }
+                Some(max_c) if pkt.frame_counter > max_c => {
+                    let shift = pkt.frame_counter - max_c;
+                    self.replay_window_bits = if shift >= 128 {
+                        1u128
+                    } else {
+                        (self.replay_window_bits << shift) | 1u128
+                    };
+                    self.max_recv_counter = Some(pkt.frame_counter);
+                }
+                Some(max_c) => {
+                    let delta = max_c - pkt.frame_counter;
+                    self.replay_window_bits |= 1u128 << delta;
+                }
+            }
+        }
         Ok(pt)
     }
 
-    fn derive_frame_key_nonce(&self, epoch: u32, counter: u64) -> ([u8; 32], [u8; 24]) {
+    fn derive_frame_key_nonce(
+        &self,
+        epoch: u32,
+        counter: u64,
+    ) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 24]>) {
         let mut h = blake3::Hasher::new_keyed(&self.base_key);
         h.update(b"ECHO-v2-SFRAME-KEY");
         h.update(self.call_id.as_bytes());
         h.update(&epoch.to_be_bytes());
         h.update(&counter.to_be_bytes());
-        let mut out = [0u8; 56];
-        h.finalize_xof().fill(&mut out);
-        let mut key = [0u8; 32];
-        let mut nonce = [0u8; 24];
+        let mut out = Zeroizing::new([0u8; 56]);
+        h.finalize_xof().fill(&mut *out);
+        let mut key = Zeroizing::new([0u8; 32]);
+        let mut nonce = Zeroizing::new([0u8; 24]);
         key.copy_from_slice(&out[..32]);
         nonce.copy_from_slice(&out[32..56]);
         (key, nonce)
@@ -297,14 +401,25 @@ pub unsafe extern "C" fn echo_av_create_call(
         let Ok(mut guard) = calls().lock() else {
             return EchoStatus::ErrInternalPanic;
         };
-        let idx = guard.len() as u32;
-        guard.push(CallSlot {
-            generation: 1,
-            ctx: Some(ctx),
-        });
+        let handle = if let Some((idx, slot)) =
+            guard.iter_mut().enumerate().find(|(_, s)| s.ctx.is_none())
+        {
+            slot.ctx = Some(ctx);
+            EchoHandle::new(slot.generation, idx as u32)
+        } else {
+            if guard.len() >= MAX_CALL_SLOTS {
+                return EchoStatus::ErrQuotaExceeded;
+            }
+            let idx = guard.len() as u32;
+            guard.push(CallSlot {
+                generation: 1,
+                ctx: Some(ctx),
+            });
+            EchoHandle::new(1, idx)
+        };
         // SAFETY: Caller guarantees writable pointers.
         unsafe {
-            out_handle.write(EchoHandle::new(1, idx));
+            out_handle.write(handle);
             out_sas_json.write(EchoOwnedBytes::from_vec(sas_json, echo_default_vec_free));
         }
         EchoStatus::Ok
@@ -381,5 +496,63 @@ mod tests {
         assert!(!sas.as_slice().is_empty());
         assert_eq!(echo_av_close_call(h), EchoStatus::Ok);
         assert_eq!(echo_av_close_call(h), EchoStatus::ErrInvalidHandle);
+    }
+
+    #[test]
+    fn wp13_sframe_sliding_window_epoch_rotation_and_sas_36bit() {
+        let shared_key = [0xCDu8; 32];
+        let mut alice = SFrameCallContext::new("call-wp13", shared_key);
+        let mut bob = SFrameCallContext::new("call-wp13", shared_key);
+        assert_eq!(alice.sas_words_6(), bob.sas_words_6());
+
+        // Out-of-order delivery within 128-frame window succeeds, replay fails.
+        let p1 = alice.seal_frame(b"f1").ok();
+        let p2 = alice.seal_frame(b"f2").ok();
+        let p3 = alice.seal_frame(b"f3").ok();
+        let (Some(p1), Some(p2), Some(p3)) = (p1, p2, p3) else {
+            return;
+        };
+        assert_eq!(bob.open_frame(&p3).ok().as_deref(), Some(b"f3".as_slice()));
+        assert_eq!(bob.open_frame(&p1).ok().as_deref(), Some(b"f1".as_slice()));
+        assert!(matches!(bob.open_frame(&p1), Err(AvError::ReplayDetected)));
+        assert_eq!(bob.open_frame(&p2).ok().as_deref(), Some(b"f2".as_slice()));
+
+        // Epoch rotation resets counter and rejects stale epoch frames.
+        assert!(alice.rotate_key_epoch().is_ok());
+        assert!(bob.rotate_key_epoch().is_ok());
+        let p_new = alice.seal_frame(b"epoch1").ok();
+        let Some(p_new) = p_new else { return };
+        assert_eq!(p_new.key_epoch, 1);
+        assert_eq!(
+            bob.open_frame(&p_new).ok().as_deref(),
+            Some(b"epoch1".as_slice())
+        );
+        assert!(matches!(bob.open_frame(&p3), Err(AvError::ReplayDetected)));
+    }
+
+    #[test]
+    fn wp13_av_ffi_slot_reuse_prevents_unbounded_growth() {
+        let key = [0x33u8; 32];
+        let mut first_slot = None;
+        for _ in 0..8 {
+            let mut h = EchoHandle::INVALID;
+            let mut sas = EchoOwnedBytes::EMPTY;
+            // SAFETY: Valid local pointers.
+            let st = unsafe {
+                echo_av_create_call(
+                    EchoByteView::from_slice(b"call-reuse"),
+                    EchoByteView::from_slice(&key),
+                    &mut h,
+                    &mut sas,
+                )
+            };
+            assert_eq!(st, EchoStatus::Ok);
+            if let Some(prev) = first_slot {
+                assert_eq!(h.slot(), prev);
+            } else {
+                first_slot = Some(h.slot());
+            }
+            assert_eq!(echo_av_close_call(h), EchoStatus::Ok);
+        }
     }
 }

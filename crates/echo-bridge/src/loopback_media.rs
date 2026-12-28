@@ -11,11 +11,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use echo_core::serve_media_uri;
+use echo_core::{serve_media_uri, CoreError};
 use echo_storage::EncryptedChunkStore;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use zeroize::Zeroize;
 
@@ -23,6 +24,7 @@ use crate::api::BridgeError;
 
 const GRANT_TTL: Duration = Duration::from_secs(2 * 3600);
 const MAX_ACTIVE_GRANTS: usize = 256;
+const MAX_CONCURRENT_MEDIA_STREAMS: usize = 64;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Active single-session loopback stream grant bound to a 256-bit random URL token.
@@ -73,14 +75,20 @@ impl LoopbackMediaServer {
             .map_err(|e| BridgeError::Io(format!("loopback local_addr failed: {e}")))?;
         let grants: Arc<Mutex<HashMap<String, GrantEntry>>> = Arc::new(Mutex::new(HashMap::new()));
         let task_grants = Arc::clone(&grants);
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_STREAMS));
 
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _peer)) = listener.accept().await else {
                     break;
                 };
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let g = Arc::clone(&task_grants);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_http_request(stream, g).await;
                 });
             }
@@ -175,7 +183,8 @@ async fn handle_http_request(
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
 
-    if method != "GET" {
+    let is_head = method == "HEAD";
+    if method != "GET" && !is_head {
         write_error(&mut stream, 405, "Method Not Allowed").await?;
         return Ok(());
     }
@@ -225,8 +234,18 @@ async fn handle_http_request(
     };
 
     let uri = format!("echo-media://chunk/{valid_chunk_id}");
-    let media_resp = match serve_media_uri(&store, &uri, range_header.as_deref()) {
+    let serve_res = tokio::task::spawn_blocking(move || {
+        serve_media_uri(&store, &uri, range_header.as_deref())
+    })
+    .await
+    .map_err(|e| BridgeError::Internal(format!("media worker join error: {e}")))?;
+
+    let media_resp = match serve_res {
         Ok(r) => r,
+        Err(CoreError::NotFound(_) | CoreError::Storage(_)) => {
+            write_error(&mut stream, 404, "Not Found").await?;
+            return Ok(());
+        }
         Err(_) => {
             write_error(&mut stream, 416, "Range Not Satisfiable").await?;
             return Ok(());
@@ -257,10 +276,12 @@ async fn handle_http_request(
         .write_all(header.as_bytes())
         .await
         .map_err(|e| BridgeError::Io(e.to_string()))?;
-    stream
-        .write_all(&media_resp.body)
-        .await
-        .map_err(|e| BridgeError::Io(e.to_string()))?;
+    if !is_head {
+        stream
+            .write_all(&media_resp.body)
+            .await
+            .map_err(|e| BridgeError::Io(e.to_string()))?;
+    }
     Ok(())
 }
 

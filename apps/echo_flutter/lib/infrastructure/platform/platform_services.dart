@@ -36,6 +36,17 @@ class EchoPlatformServices {
     }
   }
 
+  /// Returns Android private `context.filesDir` path (or `null` on desktop platforms).
+  static Future<String?> getAppFilesDir() async {
+    try {
+      return await _channel.invokeMethod<String>('getFilesDir');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   /// Requests native biometric/PIN presence confirmation before high-risk operations
   /// (mnemonic export, device approval, crypto policy downgrade, mod privilege grant).
   ///

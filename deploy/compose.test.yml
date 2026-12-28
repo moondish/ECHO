@@ -1,9 +1,9 @@
-# ECHO v2.1 WP-8B Integration Test Stack (MariaDB 10.11 + Redis 7 Cache + Non-Persistent Ephemeral Redis)
+# ECHO v2.2 Integration Test Stack (MariaDB 11 + Redis 7 Cache + Non-Persistent Ephemeral Redis)
 # Usage: docker compose -f deploy/compose.test.yml up -d
 
 services:
   mariadb-test:
-    image: mariadb:10.11
+    image: mariadb:11
     environment:
       MARIADB_DATABASE: echo_test
       MARIADB_USER: echo_test

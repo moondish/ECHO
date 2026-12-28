@@ -34,6 +34,7 @@ class _AuthPageState extends ConsumerState<AuthPage> {
   final _regHostCtrl = TextEditingController(text: '127.0.0.1:7443');
   final _regPassCtrl = TextEditingController();
   final _regPassConfirmCtrl = TextEditingController();
+  final _regInviteCtrl = TextEditingController();
   final _regOtpCtrl = TextEditingController();
   bool _useEmailOtp = false;
   RegistrationResult? _pendingBackup;
@@ -64,6 +65,7 @@ class _AuthPageState extends ConsumerState<AuthPage> {
     _regHostCtrl.dispose();
     _regPassCtrl.dispose();
     _regPassConfirmCtrl.dispose();
+    _regInviteCtrl.dispose();
     _regOtpCtrl.dispose();
     _recIdCtrl.dispose();
     _recPassCtrl.dispose();
@@ -125,6 +127,7 @@ class _AuthPageState extends ConsumerState<AuthPage> {
             nodeHost: _regHostCtrl.text,
             password: _regPassCtrl.text,
             emailOtp: _useEmailOtp ? _regOtpCtrl.text : null,
+            inviteCode: _regInviteCtrl.text.trim().isEmpty ? null : _regInviteCtrl.text.trim(),
           );
       _regPassCtrl.clear();
       _regPassConfirmCtrl.clear();
@@ -397,6 +400,13 @@ class _AuthPageState extends ConsumerState<AuthPage> {
           useLabelAsPlaceholder: true,
           label: s.t('auth.passwordConfirmLabel'),
           obscureText: true,
+          singleLine: true,
+        ),
+        const SizedBox(height: 10),
+        MiuixTextField(
+          controller: _regInviteCtrl,
+          useLabelAsPlaceholder: true,
+          label: s.t('auth.inviteCodeLabel'),
           singleLine: true,
         ),
         const SizedBox(height: 10),
